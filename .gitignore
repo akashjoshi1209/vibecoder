@@ -19,8 +19,13 @@ calc.py
 verify-perms.ts
 scan-*.ts
 
+# Ad-hoc probe scripts from process archaeology (never part of a release)
+.npmprobe*
+.growprobe*
+
 # Third-party checkouts kept alongside the repo
 brag/
+slugify/
 
 # Generated output dirs
 dist/

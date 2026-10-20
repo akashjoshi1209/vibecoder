@@ -7,6 +7,22 @@ file to the GitHub release.
 
 ## Unreleased — round 4 hardening
 
+### repo_install tool restored
+- `src/tools/repo-install.ts` was the only working copy of the `repo_install`
+  tool and was lost during the USB → new-PC migration (never committed, not in
+  the npm tarball, not on GitHub — commit `f45c664` documents the deletion).
+  Reconstructed from its pinned 9-test spec (`src/tools/repo-install.test.ts`,
+  committed for the first time — it is the contract) plus WORKLOG/NOTES:
+  GitHub shorthand/URL normalization, recipe detection (node/python/rust/go),
+  clone + install through the spawn seam, `ERROR:`/`BLOCKED` prefixes,
+  approval signatures for cross-workspace writes.
+- Windows behavior proven by end-to-end runs (not unit tests): Node ≥24
+  refuses to spawn `.cmd` directly (CVE-2024-27980 → EINVAL), so npm/yarn/pnpm
+  run through `cmd.exe /d /s /c` with a spaced `""path" args"` operand; a clone
+  killed mid-flight has its partial directory removed so the retry is not
+  refused as "non-empty"; default step timeouts are 60s/600s (an explicit
+  `timeout` is clamped to ≥1s, absent means default — not 1s).
+
 ### dist/ removed from git
 - `dist/` was committed, so every merge produced a dist-rebuild commit and the
   checked-in bundles could drift from `src/`. It is now generated: `.gitignore`
