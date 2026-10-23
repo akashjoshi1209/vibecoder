@@ -106,6 +106,21 @@ const PLAN_MODE_BANNED: Record<string, string> = {
   doas: "privilege escalation",
   git: "git state mutation",
   gh: "GitHub CLI mutation",
+  // Interpreters and shells can execute arbitrary code, so allowing them in
+  // plan mode would make the read-only phase advisory rather than enforced.
+  sh: "shell script execution",
+  bash: "shell script execution",
+  zsh: "shell script execution",
+  ksh: "shell script execution",
+  dash: "shell script execution",
+  fish: "shell script execution",
+  python: "script execution",
+  python3: "script execution",
+  py: "script execution",
+  node: "script execution",
+  powershell: "script execution",
+  pwsh: "script execution",
+  cmd: "command script execution",
 };
 
 const PLAN_MODE_GIT_ALLOWED = new Set([
@@ -119,7 +134,13 @@ const PLAN_MODE_GIT_READONLY = new Set([
   "status", "log", "diff", "show", "blame", "rev-parse", "ls-files", "describe",
 ]);
 
-const HELP_FLAGS = new Set(["-h", "--help", "-help", "/?", "/h", "-v", "--version"]);
+const PLAN_READONLY_COMMANDS = new Set([
+  "pwd", "ls", "dir", "cat", "head", "tail", "grep", "rg", "find",
+  "sed", "wc", "sort", "uniq", "cut", "tr", "basename", "dirname",
+  "realpath", "readlink", "stat", "file", "which", "where", "type",
+  "uname", "id", "whoami", "df", "du", "diff", "cmp", "test", "[",
+  "echo", "printf", "git",
+]);
 
 /** The most reliable signal that a `find` invocation is destructive. Checking
  *  argv directly avoids relying on the raw-text regex, which missed nested
@@ -167,8 +188,6 @@ export function isSandboxScratch(p: string): boolean {
 function planBannedReason(command: string): string | null {
   for (const cmd of parseCommands(command)) {
     const name = (cmd.argv[0] ?? "").toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
-    // `rm --help` is introspection, not a deletion.
-    if (cmd.argv.slice(1).some((a) => HELP_FLAGS.has(a.toLowerCase()))) continue;
     // `find` is not in the ban table (plain `find .` is inspection), so its
     // deleting/exec flags are the signal. Checked before the table lookup.
     if (name === "find") {
@@ -190,22 +209,23 @@ function planBannedReason(command: string): string | null {
       if (sub === "config" && (cmd.argv[2] ?? "") === "--get") continue;
       return `git ${sub || "state mutation"}`;
     }
-    if (name === "bun" || name === "go") {
-      // `bun test` / `go build` are read-only-ish; only package ops are banned.
-      const sub = (cmd.argv[1] ?? "").toLowerCase();
-      if (sub === "test" || sub === "build" || sub === "run" || sub === "vet") continue;
-    }
-    if (name === "cargo") {
-      if (["test", "build", "check", "clippy"].includes((cmd.argv[1] ?? "").toLowerCase())) continue;
-    }
-    if (name === "python" || name === "python3" || name === "py" || name === "node") {
-      continue; // running a script is an inspection action
-    }
     if (name === "mv") {
       // Moving a file inside the workspace is still a write; keep it banned.
       return why;
     }
     return why;
+  }
+  for (const cmd of parseCommands(command)) {
+    const name = (cmd.argv[0] ?? "").toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
+    if (!PLAN_READONLY_COMMANDS.has(name)) {
+      return `command "${name || "(empty)"}" is not in the plan-mode read-only allowlist`;
+    }
+    if (name === "sed" && cmd.argv.slice(1).some((a) => /^--in-place(?:=|$)|^-i(?:$|[^a-z])/i.test(a))) {
+      return "sed in-place mode writes files";
+    }
+    if (name === "sort" && cmd.argv.slice(1).some((a) => a === "-o" || /^-o.+/.test(a) || a === "--output" || a.startsWith("--output="))) {
+      return "sort output option writes a file";
+    }
   }
   // Output redirection and tee write files, so they are refused in plan mode
   // regardless of where they point.
@@ -405,6 +425,7 @@ registerTool({
           ...sandboxEnv,
         } as Record<string, string>,
         timeoutMs: timeout,
+        maxOutputBytes: Math.min(8_000_000, Math.max(256_000, resolveMaxOutput() * 4)),
         signal: ctx.signal,
       });
     } catch (err: unknown) {

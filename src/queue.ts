@@ -1,9 +1,10 @@
 // Persistent task queue: tasks captured while offline (or with a plan-mode note)
 // are stored here and drained by the daemon / in-app poller once connectivity
 // is back. Survives process restarts.
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, dirname } from "node:path";
+import { writeFileAtomic } from "./atomic-file";
 
 export type TaskStatus = "queued" | "running" | "done" | "failed";
 
@@ -66,15 +67,20 @@ function read(): QueuedTask[] {
   if (!existsSync(f)) return [];
   try {
     const arr = JSON.parse(readFileSync(f, "utf8"));
-    return Array.isArray(arr) ? arr : [];
-  } catch {
-    return [];
+    if (!Array.isArray(arr)) throw new Error("root value is not an array");
+    if (arr.some((t) => !t || typeof t !== "object" || typeof t.id !== "string" || typeof t.userMessage !== "string")) {
+      throw new Error("one or more task entries are invalid");
+    }
+    return arr as QueuedTask[];
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Task queue file is unreadable (${f}); it was left untouched to protect queued work. ${detail}`);
   }
 }
 
 function write(tasks: QueuedTask[]): void {
   mkdirSync(dirname(queueFile()), { recursive: true });
-  writeFileSync(queueFile(), JSON.stringify(tasks, null, 2));
+  writeFileAtomic(queueFile(), JSON.stringify(tasks, null, 2));
 }
 
 function newId(): string {
@@ -89,7 +95,7 @@ function newId(): string {
 // lock long enough for that to be a real risk.
 // ---------------------------------------------------------------------------
 
-const LOCK_STALE_MS = 2_000;
+const LOCK_STALE_MS = 30_000;
 const LOCK_ACQUIRE_TIMEOUT_MS = 5_000;
 
 function lockPath(): string {

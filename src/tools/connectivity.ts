@@ -1,6 +1,8 @@
 import { registerTool, type ToolContext } from "./registry";
 import { spawnCollect } from "./proc";
 import { existsSync } from "node:fs";
+import { networkDenied } from "./network-policy";
+import { childEnv } from "./child-env";
 
 /**
  * Local network diagnostics for the laptop this agent runs on. Performs
@@ -37,6 +39,8 @@ registerTool({
     // Resolve target for ping + DNS + HTTP.
     const target = url || host;
     if (!target) return "ERROR: host or url is required";
+    const denied = networkDenied(ctx, "network_check", target);
+    if (denied) return denied;
 
     const results: string[] = [];
     const checks: string[] = [];
@@ -84,7 +88,7 @@ async function pingHost(ctx: ToolContext, host: string): Promise<string> {
   try {
     const res = await spawnCollect({
       cmd: ["ping", "-c", "3", "-W", "5", host],
-      env: { ...process.env, NO_COLOR: "1" },
+      env: childEnv(ctx, { NO_COLOR: "1" }),
       signal: ctx.signal,
     });
     let out = "";
@@ -105,7 +109,7 @@ async function resolveDNS(ctx: ToolContext, host: string): Promise<string> {
     try {
       const res = await spawnCollect({
         cmd: ["dig", "+short", host],
-        env: { ...process.env, NO_COLOR: "1" },
+        env: childEnv(ctx, { NO_COLOR: "1" }),
         signal: ctx.signal,
       });
       const ips = res.stdout.trim().split("\n").filter(Boolean);
@@ -119,7 +123,7 @@ async function resolveDNS(ctx: ToolContext, host: string): Promise<string> {
     try {
       const res = await spawnCollect({
         cmd: ["getent", "hosts", host],
-        env: { ...process.env, NO_COLOR: "1" },
+        env: childEnv(ctx, { NO_COLOR: "1" }),
         signal: ctx.signal,
       });
       const lines = res.stdout.trim().split("\n").filter(Boolean);
@@ -175,7 +179,7 @@ async function lanGateway(ctx: ToolContext): Promise<string> {
     try {
       const res = await spawnCollect({
         cmd: ["ip", "route"],
-        env: { ...process.env, NO_COLOR: "1" },
+        env: childEnv(ctx, { NO_COLOR: "1" }),
         signal: ctx.signal,
       });
       const lines = res.stdout.split("\n").filter((l) => l.startsWith("default via"));
@@ -192,7 +196,7 @@ async function lanGateway(ctx: ToolContext): Promise<string> {
     try {
       const res = await spawnCollect({
         cmd: ["netstat", "-rn"],
-        env: { ...process.env, NO_COLOR: "1" },
+        env: childEnv(ctx, { NO_COLOR: "1" }),
         signal: ctx.signal,
       });
       const lines = res.stdout.split("\n").filter((l) => l.startsWith("default"));
@@ -229,7 +233,7 @@ async function binaryExists(ctx: ToolContext, name: string): Promise<boolean> {
   try {
     const res = await spawnCollect({
       cmd: ["which", name],
-      env: { ...process.env, NO_COLOR: "1" },
+      env: childEnv(ctx, { NO_COLOR: "1" }),
       signal: ctx.signal,
     });
     return res.exitCode === 0 && res.stdout.trim().length > 0;

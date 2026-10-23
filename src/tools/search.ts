@@ -4,6 +4,7 @@ import { globScan } from "./glob";
 import { pathDenied } from "./fs-utils";
 import { numberSetting } from "../runtime";
 import { grepFallback } from "./grep-fallback";
+import { childEnv } from "./child-env";
 
 /**
  * Results returned per call.
@@ -131,7 +132,7 @@ registerTool({
           "--",
           dir,
         ],
-        env: { ...process.env, NO_COLOR: "1" } as Record<string, string>,
+        env: childEnv(ctx, { NO_COLOR: "1" }),
         timeoutMs: timeout,
         signal: ctx.signal,
       });

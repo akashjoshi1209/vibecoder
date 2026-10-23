@@ -93,6 +93,11 @@ vibecoder setup          # interactive: writes ~/.vibecoder/config.json + ~/.vib
 vibecoder doctor         # checks install, config, providers, connectivity
 ```
 
+Setup selects safer defaults unless you opt out: file tools stay inside the
+workspace, and destructive shell commands ask before running. `vibecoder setup
+--yes` also uses the safer preset. API keys entered during setup replace older
+values in `.env`.
+
 ## Customizing vibecoder
 
 Everything is a text file you own:
@@ -151,6 +156,7 @@ Key fields:
 
 - `provider` / `model` — defaults
 - `permissions` — `allow`/`ask`/`deny` for destructive commands, network, and workspace-scoped filesystem access (see [THREAT_MODEL.md](THREAT_MODEL.md) for exactly what that does and does not protect)
+- `maxCostUsd` — an estimated spend guard. It needs known pricing and provider token usage; it limits output where possible, but one response can exceed the estimate.
 - `temperature`, `maxInputTokens`, `maxInputTokensPerMinute` — sampling + budget controls
 - `providers` — any OpenAI-compatible endpoint or Anthropic, one entry per provider
 - `routing` — dual-model routing (fast chat model + heavy task model)

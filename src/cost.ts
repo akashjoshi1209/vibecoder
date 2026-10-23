@@ -9,7 +9,7 @@ export interface CostEvent {
   inputTokens: number;
   outputTokens: number;
   reasoningTokens?: number;
-  estimatedCostUsd: number;
+  estimatedCostUsd: number | null;
   timestamp: number;
 }
 
@@ -19,6 +19,7 @@ export interface CostSummary {
   totalOutputTokens: number;
   totalReasoningTokens: number;
   totalCostUsd: number;
+  unknownCostTurns: number;
   byTurn: CostEvent[];
 }
 
@@ -35,8 +36,8 @@ const TOKEN_COSTS: Record<string, { input: number; output: number; reasoning?: n
   ollama:          { input: 0.0, output: 0.0 },
 };
 
-function rateFor(provider: string, _model: string): { input: number; output: number; reasoning?: number } {
-  return TOKEN_COSTS[provider] ?? { input: 0.00001, output: 0.00003 };
+function rateFor(provider: string, _model: string): { input: number; output: number; reasoning?: number } | null {
+  return Object.prototype.hasOwnProperty.call(TOKEN_COSTS, provider) ? TOKEN_COSTS[provider] : null;
 }
 
 /**
@@ -50,14 +51,15 @@ function rateFor(provider: string, _model: string): { input: number; output: num
 export function ratesPerMillion(
   provider: string,
   model: string,
-): { input: number; output: number; reasoning?: number } {
+): { input: number; output: number; reasoning?: number } | undefined {
   const r = rateFor(provider, model);
+  if (!r) return undefined;
   return { input: r.input * 1e6, output: r.output * 1e6, reasoning: r.reasoning };
 }
 
 /** True when a provider's pricing is known rather than the blanket fallback. */
 export function hasKnownRates(provider: string): boolean {
-  return provider in TOKEN_COSTS;
+  return Object.prototype.hasOwnProperty.call(TOKEN_COSTS, provider);
 }
 
 export function recordCost(params: {
@@ -66,11 +68,14 @@ export function recordCost(params: {
   inputTokens: number;
   outputTokens: number;
   reasoningTokens?: number;
+  estimatedCostUsd?: number | null;
 }): CostEvent {
   const rate = rateFor(params.provider, params.model);
-  const inputCost = params.inputTokens * rate.input;
-  const outputCost = params.outputTokens * rate.output;
-  const reasoningCost = (params.reasoningTokens ?? 0) * (rate.reasoning ?? rate.output);
+  const reasoningTokens = Math.min(params.outputTokens, params.reasoningTokens ?? 0);
+  const visibleOutputTokens = params.outputTokens - reasoningTokens;
+  const inputCost = rate ? params.inputTokens * rate.input : 0;
+  const outputCost = rate ? visibleOutputTokens * rate.output : 0;
+  const reasoningCost = rate ? reasoningTokens * (rate.reasoning ?? rate.output) : 0;
   const event: CostEvent = {
     turnIndex: turnIndex++,
     provider: params.provider,
@@ -78,7 +83,12 @@ export function recordCost(params: {
     inputTokens: params.inputTokens,
     outputTokens: params.outputTokens,
     reasoningTokens: params.reasoningTokens,
-    estimatedCostUsd: inputCost + outputCost + reasoningCost,
+    estimatedCostUsd:
+      params.estimatedCostUsd !== undefined
+        ? params.estimatedCostUsd
+        : rate
+          ? inputCost + outputCost + reasoningCost
+          : null,
     timestamp: Date.now(),
   };
   byTurn.push(event);
@@ -89,13 +99,15 @@ export function costSummary(): CostSummary {
   const totalInput = byTurn.reduce((s, e) => s + e.inputTokens, 0);
   const totalOutput = byTurn.reduce((s, e) => s + e.outputTokens, 0);
   const totalReasoning = byTurn.reduce((s, e) => s + (e.reasoningTokens ?? 0), 0);
-  const totalCost = byTurn.reduce((s, e) => s + e.estimatedCostUsd, 0);
+  const totalCost = byTurn.reduce((s, e) => s + (e.estimatedCostUsd ?? 0), 0);
+  const unknownCostTurns = byTurn.filter((e) => e.estimatedCostUsd === null).length;
   return {
     turnCount: byTurn.length,
     totalInputTokens: totalInput,
     totalOutputTokens: totalOutput,
     totalReasoningTokens: totalReasoning,
     totalCostUsd: totalCost,
+    unknownCostTurns,
     byTurn: byTurn,
   };
 }
@@ -113,11 +125,11 @@ export function costReportText(): string {
     `  input:  ${s.totalInputTokens.toLocaleString()} tokens`,
     `  output: ${s.totalOutputTokens.toLocaleString()} tokens`,
     `  reasoning: ${s.totalReasoningTokens.toLocaleString()} tokens`,
-    `  estimated cost: $${s.totalCostUsd.toFixed(6)} (this session, rough estimate)`,
+    `  estimated cost: $${s.totalCostUsd.toFixed(6)} known${s.unknownCostTurns ? `; ${s.unknownCostTurns} turn(s) have unknown pricing` : ""}`,
     ``,
     `  per-turn breakdown:`,
     ...s.byTurn.map((e) =>
-      `    turn ${e.turnIndex}: ${e.provider}/${e.model} · in ${e.inputTokens} · out ${e.outputTokens}${e.reasoningTokens ? ` · reasoning ${e.reasoningTokens}` : ""} · ~$${e.estimatedCostUsd.toFixed(6)}`
+      `    turn ${e.turnIndex}: ${e.provider}/${e.model} · in ${e.inputTokens} · out ${e.outputTokens}${e.reasoningTokens ? ` · reasoning ${e.reasoningTokens}` : ""} · ${e.estimatedCostUsd === null ? "cost unknown" : `~$${e.estimatedCostUsd.toFixed(6)}`}`
     ),
   ];
   return lines.join("\n");

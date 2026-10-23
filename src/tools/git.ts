@@ -1,4 +1,6 @@
 import { registerTool, type ToolContext } from "./registry";
+import { networkDenied } from "./network-policy";
+import { childEnv } from "./child-env";
 import { spawnCollect } from "./proc";
 import { pathDenied } from "./fs-utils";
 import { recordNote } from "../changelog";
@@ -179,6 +181,8 @@ registerTool({
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const remote = String(args.remote ?? "origin").trim() || "origin";
     if (ctx.planPhase) return gitPlanBlocked("push")!;
+    const denied = networkDenied(ctx, "git_push_ff", remote);
+    if (denied) return denied;
     // A push reaches a remote and can publish or overwrite someone else's work.
     // With destructive=deny the policy layer is only consulted for shell
     // commands, so a mutating git tool has to ask the gate itself.
@@ -227,7 +231,7 @@ async function runGit(args: string[], label: string, ctx: ToolContext): Promise<
   const res = await spawnCollect({
     cmd: ["git", ...args],
     cwd: ctx.cwd,
-    env: { ...process.env, NO_COLOR: "1", GIT_PAGER: "cat" },
+    env: childEnv(ctx, { NO_COLOR: "1", GIT_PAGER: "cat" }),
     signal: ctx.signal,
   });
   let out = "";

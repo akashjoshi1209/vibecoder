@@ -1,7 +1,6 @@
 import { registerTool, type ToolContext } from "./registry";
 import { spawnCollect } from "./proc";
-
-const ENV = () => ({ ...process.env, NO_COLOR: "1" }) as Record<string, string>;
+import { childEnv } from "./child-env";
 
 /**
  * Run a Termux:API command and normalize stdout/stderr/exit code into a single
@@ -15,7 +14,7 @@ async function runTermux(
 ): Promise<string> {
   const res = await spawnCollect({
     cmd,
-    env: ENV(),
+    env: childEnv(ctx, { NO_COLOR: "1" }),
     timeoutMs: opts.timeoutMs ?? 30_000,
     signal: ctx.signal,
   });

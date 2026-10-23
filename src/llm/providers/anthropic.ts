@@ -1,4 +1,4 @@
-import { ContextTooLargeError, RateLimitError, type ChatOptions, type ChatChunk, type StreamResult, type ToolCall, type LLMProvider, type ProviderConfig } from "../types";
+import { ContextTooLargeError, RateLimitError, type ChatOptions, type ChatChunk, type StreamResult, type ToolCall, type LLMProvider, type ProviderConfig, type TokenUsage } from "../types";
 import { withTimeout, LLMTimeoutError, type TimeoutSpec } from "../timeout";
 import { isTransientRateLimit, isLongRateLimitWindow, parseRetryAfter, sleepAbortable } from "../retry";
 import { parseToolArguments } from "../args";
@@ -146,6 +146,7 @@ export class AnthropicProvider implements LLMProvider {
     const toolCalls: ToolCall[] = [];
     let finishReason: string | null = null;
     let currentTool: { id: string; name: string; startIdx: number; args: string } | null = null;
+    let usage: TokenUsage | undefined;
 
     const flushTool = () => {
       if (!currentTool) return;
@@ -170,6 +171,14 @@ export class AnthropicProvider implements LLMProvider {
       const type = json.type;
       if (type === "message_delta") {
         finishReason = json.delta?.stop_reason ?? finishReason;
+        const u = json.usage;
+        if (u) {
+          usage = {
+            promptTokens: usage?.promptTokens,
+            completionTokens: u.output_tokens ?? usage?.completionTokens,
+          };
+          onChunk({ content: "", usage });
+        }
       } else if (type === "content_block_start") {
         if (json.content_block?.type === "tool_use") {
           flushTool();
@@ -191,7 +200,17 @@ export class AnthropicProvider implements LLMProvider {
       } else if (type === "content_block_stop") {
         flushTool();
       } else if (type === "message_start") {
-        // ignore
+        const u = json.message?.usage;
+        if (u) {
+          usage = {
+            promptTokens:
+              (u.input_tokens ?? 0) +
+              (u.cache_creation_input_tokens ?? 0) +
+              (u.cache_read_input_tokens ?? 0),
+            completionTokens: usage?.completionTokens,
+          };
+          onChunk({ content: "", usage });
+        }
       }
     };
 
@@ -209,6 +228,6 @@ export class AnthropicProvider implements LLMProvider {
     }
     flushTool();
     if (toolCalls.length) onChunk({ content: "", tool_calls: toolCalls.map((c) => ({ ...c })) });
-    return { text, toolCalls, finishReason };
+    return { text, toolCalls, finishReason, usage };
   }
 }

@@ -20,6 +20,15 @@ import { RatePacer, paceWait } from "../llm/pace";
 import { parseContextGap } from "../llm/retry";
 import type { RunTrace } from "../trace";
 
+// Parallel calls are limited to tools whose contract is read-only. Unknown,
+// extension, MCP, and mutating tools run serially to avoid races on shared state.
+const PARALLEL_SAFE_TOOLS = new Set([
+  "list_dir", "read_file", "glob", "grep",
+  "git_status", "git_log", "git_diff", "git_branch", "git_remote", "git_tag", "git_show",
+  "fetch_url", "web_search", "network_check", "network_ping", "tailscale_status",
+  "env_get", "env_list", "termux_battery", "self_about",
+]);
+
 export interface AgentCallbacks {
   onModelText?: (text: string) => void;
   onReasoning?: (text: string) => void;
@@ -55,6 +64,9 @@ export interface AgentResult {
   usage?: { promptTokens: number; completionTokens: number; reasoningTokens: number };
   /** Set when the turn stopped because maxCostUsd was reached. */
   costCapHit?: { limitUsd: number; spentUsd: number };
+  /** Estimated spend across providers, null when any required rate/usage is unknown. */
+  estimatedCostUsd?: number | null;
+  costCapUnavailable?: boolean;
   /** The compaction digest after this turn, when one exists. Persist it with
    *  the session and hand it back as `compactionSummary` on the next turn so
    *  folded-away findings survive resume instead of evaporating. */
@@ -230,6 +242,8 @@ export async function runAgent(
   let completionTokens = 0;
   let reasoningTokens = 0;
   let sawUsage = false;
+  let costKnown = options.costRates !== undefined;
+  let accumulatedCostUsd = 0;
   const usageOrUndefined = () =>
     sawUsage ? { promptTokens, completionTokens, reasoningTokens } : undefined;
   const costCap = options.maxCostUsd;
@@ -237,21 +251,22 @@ export async function runAgent(
   // pricing is per-provider and the cap must keep being evaluated against the
   // model actually answering, not the one the turn started on.
   let rates = options.costRates;
-  const spentUsd = () =>
-    rates
-      ? (promptTokens * rates.input +
-          completionTokens * rates.output +
-          reasoningTokens * (rates.reasoning ?? rates.output)) /
-        1_000_000
-      : 0;
+  const usageCost = (
+    usage: { promptTokens?: number | null; completionTokens?: number | null; reasoningTokens?: number | null } | undefined,
+    price: { input: number; output: number; reasoning?: number } | undefined,
+  ): number | null => {
+    if (!usage || !price) return null;
+    const input = usage.promptTokens ?? 0;
+    const output = usage.completionTokens ?? 0;
+    const reasoning = Math.min(output, usage.reasoningTokens ?? 0);
+    return (input * price.input + Math.max(0, output - reasoning) * price.output + reasoning * (price.reasoning ?? price.output)) / 1_000_000;
+  };
+  const usageComplete = (usage?: { promptTokens?: number | null; completionTokens?: number | null }) =>
+    typeof usage?.promptTokens === "number" && typeof usage.completionTokens === "number";
+  const spentUsd = () => accumulatedCostUsd;
   /** What one provider response cost, for the per-step trace record. */
   const stepCostUsd = (u?: { promptTokens?: number | null; completionTokens?: number | null; reasoningTokens?: number | null }) =>
-    !rates || !u
-      ? 0
-      : ((u.promptTokens ?? 0) * rates.input +
-          (u.completionTokens ?? 0) * rates.output +
-          (u.reasoningTokens ?? 0) * (rates.reasoning ?? rates.output)) /
-        1_000_000;
+    usageCost(u, rates) ?? 0;
 
   /**
    * Fold the oldest foldable range of `history` into the digest.
@@ -270,6 +285,17 @@ export async function runAgent(
     });
     if (!plan) return false;
     const source = history.slice(plan.start, plan.end);
+    // Compaction is a billed provider call too. Bound its estimated prompt and
+    // maximum summary output before sending it, just like a normal turn step.
+    if (costCap !== undefined) {
+      if (!rates || !costKnown) return false;
+      const remaining = Math.max(0, costCap - spentUsd());
+      const summaryMaxTokens = Math.max(256, Math.min(2048, Math.floor(effectiveBudget() * 0.15)));
+      const inputEstimate = (plan.tokens + (compaction?.summary ? estimateTokens(compaction.summary) : 0) + 512) * rates.input / 1_000_000;
+      const outputRate = Math.max(rates.output, rates.reasoning ?? rates.output);
+      const outputEstimate = summaryMaxTokens * outputRate / 1_000_000;
+      if (inputEstimate + outputEstimate > remaining) return false;
+    }
     // The summarizer call is a real request on the same per-minute budget.
     await paceWait(pacer, plan.tokens, options.signal);
     const summary = await summarizeHistory(activeProvider, {
@@ -287,6 +313,11 @@ export async function runAgent(
       promptTokens += summary.usage.promptTokens ?? 0;
       completionTokens += summary.usage.completionTokens ?? 0;
       reasoningTokens += summary.usage.reasoningTokens ?? 0;
+      const cost = usageCost(summary.usage, rates);
+      if (cost === null || !usageComplete(summary.usage)) costKnown = false;
+      else accumulatedCostUsd += cost;
+    } else {
+      costKnown = false;
     }
     compaction = { summary: summary.text, foldedCount: plan.end };
     const info = {
@@ -309,15 +340,22 @@ export async function runAgent(
       aborted: r.aborted,
       usage: r.usage ?? null,
       costCapHit: r.costCapHit ?? null,
-      costUsd: sawUsage ? spentUsd() : null,
+      costUsd: sawUsage && costKnown ? spentUsd() : null,
     });
-    const out = compaction ? { ...r, compactionSummary: compaction.summary } : r;
+    const withCost = { ...r, estimatedCostUsd: sawUsage && costKnown ? spentUsd() : null };
+    const out = compaction ? { ...withCost, compactionSummary: compaction.summary } : withCost;
     return failoverTo ? { ...out, failoverTo } : out;
   };
 
   options.trace?.write({ kind: "turn.start", model: options.model, cwd: options.toolCtx.cwd });
 
   for (let step = 0; step < maxSteps; step++) {
+    if (costCap !== undefined && (!rates || !costKnown)) {
+      const msg = `Cannot continue this turn: pricing or token usage for ${activeModel} is unknown, so maxCostUsd cannot be enforced safely.`;
+      callbacks.onModelText?.(`\n${msg}\n`);
+      callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "cost_cap_unavailable" });
+      return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true });
+    }
     // Cost cap, evaluated before the next provider call is billed. Checked at the
     // top of the step rather than the bottom so a turn that overshoots stops
     // without one further round trip.
@@ -390,6 +428,38 @@ export async function runAgent(
           ...options.chatOptions,
         };
 
+        if (costCap !== undefined && (!rates || !costKnown)) {
+          const msg = `Cannot continue this turn: pricing or token usage for ${activeModel} is unknown, so maxCostUsd cannot be enforced safely.`;
+          callbacks.onModelText?.(`\n${msg}\n`);
+          callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "cost_cap_unavailable" });
+          return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true });
+        }
+
+        if (costCap !== undefined && rates && costKnown) {
+          const remaining = Math.max(0, costCap - spentUsd());
+          const inputEstimate = estimateRequestTokens() * rates.input / 1_000_000;
+          const outputRate = Math.max(rates.output, rates.reasoning ?? rates.output);
+          const availableOutputTokens = outputRate > 0
+            ? Math.floor(Math.max(0, remaining - inputEstimate) * 1_000_000 / outputRate)
+            : Number.POSITIVE_INFINITY;
+          if (inputEstimate > remaining || availableOutputTokens < 1) {
+            const spent = spentUsd();
+            const msg = `(stopped before another provider call: the estimated prompt would use the remaining $${remaining.toFixed(4)} budget. maxCostUsd is an estimate, and one response can still exceed it.)`;
+            callbacks.onModelText?.(`\n${msg}\n`);
+            callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "cost_cap" });
+            return withState({
+              finalText: msg,
+              toolCalls,
+              steps: step,
+              aborted: false,
+              usage: usageOrUndefined(),
+              costCapHit: { limitUsd: costCap, spentUsd: spent },
+            });
+          }
+          const requestedOutputTokens = chatOpts.max_tokens ?? 4096;
+          chatOpts.max_tokens = Math.min(requestedOutputTokens, availableOutputTokens);
+        }
+
         // Pace to the provider's per-minute budget before sending.
         try {
           await paceWait(pacer, estimateRequestTokens(), options.signal);
@@ -408,6 +478,27 @@ export async function runAgent(
             promptTokens += result.usage.promptTokens ?? 0;
             completionTokens += result.usage.completionTokens ?? 0;
             reasoningTokens += result.usage.reasoningTokens ?? 0;
+            const cost = usageCost(result.usage, rates);
+            if (cost === null || !usageComplete(result.usage)) costKnown = false;
+            else accumulatedCostUsd += cost;
+          } else {
+            costKnown = false;
+          }
+          if (
+            costCap !== undefined &&
+            (!usageComplete(result.usage) || !rates || !costKnown)
+          ) {
+            const msg = `\n[stopped: ${activeModel} did not report token usage, so maxCostUsd cannot be enforced safely. No further tools or model calls will run. Configure a provider that reports usage or remove the cost cap.]`;
+            callbacks.onModelText?.(msg + "\n");
+            callbacks.onDone?.({ text: result.text, toolCalls: [], finishReason: "cost_cap_unavailable" });
+            return withState({
+              finalText: `${result.text}${msg}`,
+              toolCalls,
+              steps: step + 1,
+              aborted: false,
+              usage: usageOrUndefined(),
+              costCapUnavailable: true,
+            });
           }
           options.trace?.write({
             kind: "llm.step",
@@ -416,7 +507,7 @@ export async function runAgent(
             completionTokens: result.usage?.completionTokens ?? null,
             reasoningTokens: result.usage?.reasoningTokens ?? null,
             finish: result.finishReason,
-            costUsd: stepCostUsd(result.usage),
+            costUsd: usageComplete(result.usage) && rates ? stepCostUsd(result.usage) : null,
           });
           break; // success
         } catch (err: any) {
@@ -488,7 +579,7 @@ export async function runAgent(
         if (fb) {
           activeProvider = fb.provider;
           activeModel = fb.model;
-          if (fb.costRates) rates = fb.costRates;
+          rates = fb.costRates;
           failoverTo = fb.model;
           consecutiveFailures = 0;
           lastRateLimitLong = false;
@@ -622,7 +713,12 @@ export async function runAgent(
     // cannot be decided before the parallel fan-out.
     const approvalMayFire = needsApproval(options.toolCtx);
     let results: ToolResult[];
-    if (parallelCalls.length >= PARALLEL_THRESHOLD && !callbacks.confirmTool && !approvalMayFire) {
+    if (
+      parallelCalls.length >= PARALLEL_THRESHOLD &&
+      parallelCalls.every((call) => PARALLEL_SAFE_TOOLS.has(call.name)) &&
+      !callbacks.confirmTool &&
+      !approvalMayFire
+    ) {
       // Parallel: fire all tool starts together, then collect results in order.
       toolCalls += parallelCalls.length;
       for (const call of parallelCalls) {

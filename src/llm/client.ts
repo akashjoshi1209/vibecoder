@@ -41,8 +41,9 @@ export interface RootConfig {
   maxInputTokens?: number;
   /** Optional per-minute input-token cap for pacing (e.g. GROQ free-tier ITPM). */
   maxInputTokensPerMinute?: number;
-  /** Optional per-session cost cap in USD. When set, the agent stops after the
-   *  cumulative estimated cost exceeds this value. Default: undefined (no cap). */
+  /** Optional estimated spend guard in USD. Requires known rates and provider
+   *  usage; max output is reduced to fit the remaining estimate when possible.
+   *  A provider response can still exceed the estimate. */
   maxCostUsd?: number;
     /** Max characters of shell output returned to the model per tool call.
      *  Default 30000. Overlong output is trimmed from the middle, keeping the
@@ -71,7 +72,7 @@ export interface RootConfig {
      *  "allow" = run freely (default, backward-compatible). "ask" = prompt before running.
      *  "deny" = block entirely. */
     destructive?: "allow" | "ask" | "deny";
-    /** Controls network access from bash (curl, wget, fetch, etc.). */
+    /** Controls built-in network tools and classified outbound shell commands. */
     network?: "allow" | "deny";
     /** Controls filesystem access scope for file tools and bash.
      *  "workspace" = restrict to the current working directory tree.

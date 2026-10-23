@@ -69,7 +69,18 @@ describe("loadConfig", () => {
 
   test("VIBECODER_CONFIG is a full takeover, not a merge", async () => {
     const custom = join(dir, "custom.json");
-    writeFileSync(custom, JSON.stringify({ provider: "groq", model: "llama-x" }));
+    writeFileSync(custom, JSON.stringify({
+      provider: "groq",
+      model: "llama-x",
+      providers: {
+        groq: {
+          type: "openai-compatible",
+          baseURL: "https://api.groq.com/openai/v1",
+          apiKeyEnv: "GROQ_API_KEY",
+          models: ["llama-x"],
+        },
+      },
+    }));
     process.env.VIBECODER_CONFIG = custom;
     const info = configPaths();
     expect(info.effectiveFile).toBe(custom);

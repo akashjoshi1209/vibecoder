@@ -34,6 +34,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { spawnCollect } from "./tools/proc";
+import { writeFileAtomic } from "./atomic-file";
 
 /** Untracked files above this size are recorded but not restorable. */
 const MAX_BLOB_BYTES = 16 * 1024 * 1024;
@@ -230,7 +231,7 @@ function readIndex(): Checkpoint[] {
 
 function writeIndexFile(index: Index): void {
   mkdirSync(checkpointsDir(), { recursive: true });
-  writeFileSync(indexFile(), JSON.stringify(index, null, 2), "utf8");
+  writeFileAtomic(indexFile(), JSON.stringify(index, null, 2));
 }
 
 /**

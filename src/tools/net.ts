@@ -1,4 +1,9 @@
 import { registerTool, type ToolContext } from "./registry";
+import { networkDenied } from "./network-policy";
+import { assertPublicHttpUrl } from "./public-url";
+
+const MAX_FETCH_CHARS = 20_000;
+const MAX_REDIRECTS = 5;
 
 registerTool({
   definition: {
@@ -21,8 +26,10 @@ registerTool({
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const url = String(args.url ?? "");
     if (!/^https?:\/\//i.test(url)) return `ERROR: unsupported URL (must be http or https): ${url}`;
-    const maxChars = Math.max(100, Number(args.maxChars ?? 4000) || 4000);
-    const timeoutMs = Math.max(1000, Number(args.timeoutMs ?? 20000) || 20000);
+    const denied = networkDenied(ctx, "fetch_url", url);
+    if (denied) return denied;
+    const maxChars = Math.min(MAX_FETCH_CHARS, Math.max(100, Number(args.maxChars ?? 4000) || 4000));
+    const timeoutMs = Math.min(120_000, Math.max(1000, Number(args.timeoutMs ?? 20000) || 20000));
 
     const ac = new AbortController();
     let timedOut = false;
@@ -34,7 +41,20 @@ registerTool({
     if (ctx.signal?.aborted) onAbort();
     else ctx.signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await fetch(url, { redirect: "follow", signal: ac.signal });
+      let current = url;
+      let res: Response;
+      for (let redirects = 0; ; redirects++) {
+        const safe = await assertPublicHttpUrl(current, ac.signal);
+        res = await fetch(safe, { redirect: "manual", signal: ac.signal });
+        if (![301, 302, 303, 307, 308].includes(res.status)) break;
+        const location = res.headers.get("location");
+        await res.body?.cancel().catch(() => {});
+        if (!location) return `ERROR: redirect from ${safe.hostname} had no Location header`;
+        if (redirects >= MAX_REDIRECTS) return `ERROR: too many redirects (limit ${MAX_REDIRECTS})`;
+        const next = new URL(location, safe);
+        if (safe.protocol === "https:" && next.protocol !== "https:") return "ERROR: refusing HTTPS to HTTP redirect";
+        current = next.href;
+      }
       if (!res.ok) return `ERROR: HTTP ${res.status} ${res.statusText}`;
       const ctype = res.headers.get("content-type") ?? "";
 

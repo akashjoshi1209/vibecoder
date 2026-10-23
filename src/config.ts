@@ -2,11 +2,12 @@
 // installed package: settings in ~/.vibecoder/config.json are deep-merged over
 // the built-in defaults (the package's config.json). Point VIBECODER_CONFIG at
 // a file to take full ownership (that file is used exactly as-is, no merge).
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RootConfig } from "./llm/client";
 import { resolvePackageFile } from "./paths";
+import { writeFileAtomic } from "./atomic-file";
 
 export interface ConfigPaths {
   /** Built-in defaults shipped with the package (null if not found). */
@@ -57,8 +58,8 @@ export const FALLBACK_CONFIG: RootConfig = {
      *  Set true only when a task genuinely needs those vars in a subprocess. */
     exposeSecrets: false,
   },
-  /** Optional per-session cost cap in USD. When set, the agent stops after the
-   *  cumulative estimated cost exceeds this value. Default: undefined (no cap). */
+  /** Optional estimated spend guard in USD. Requires known rates and reported
+   *  usage; a response may still exceed the estimate. Default: undefined. */
   maxCostUsd: undefined,
   /** Max characters of shell output returned to the model per call (default 30000).
    *  Overlong output is trimmed from the middle, keeping the head (first errors)
@@ -112,6 +113,9 @@ export function validateConfig(cfg: unknown): string[] {
     errors.push("config.providers must be an object mapping provider names to config");
   } else {
     const providers = o.providers as Record<string, unknown>;
+    if (typeof o.provider === "string" && o.provider && !Object.prototype.hasOwnProperty.call(providers, o.provider)) {
+      errors.push(`config.provider references unknown provider "${o.provider}"`);
+    }
     for (const name of Object.keys(providers)) {
       const p = providers[name];
       if (!isPlainObject(p)) {
@@ -135,6 +139,14 @@ export function validateConfig(cfg: unknown): string[] {
         errors.push(`providers."${name}".models must be a non-empty array of model IDs`);
       } else if (!models.every((m: unknown) => typeof m === "string")) {
         errors.push(`providers."${name}".models must all be strings`);
+      }
+    }
+    if (isPlainObject(o.routing)) {
+      for (const key of ["chatProvider", "heavyProvider", "offlineProvider"] as const) {
+        const providerName = o.routing[key];
+        if (typeof providerName === "string" && providerName && !Object.prototype.hasOwnProperty.call(providers, providerName)) {
+          errors.push(`config.routing.${key} references unknown provider "${providerName}"`);
+        }
       }
     }
   }
@@ -247,7 +259,15 @@ export function loadJsonFile<T = unknown>(file: string): T {
  */
 export async function loadConfig(path?: string): Promise<RootConfig> {
   if (path) return loadJsonFile<RootConfig>(path);
-  if (process.env.VIBECODER_CONFIG) return loadJsonFile<RootConfig>(process.env.VIBECODER_CONFIG);
+  if (process.env.VIBECODER_CONFIG) {
+    const file = process.env.VIBECODER_CONFIG;
+    const cfg = loadJsonFile<RootConfig>(file);
+    const errors = validateConfig(cfg);
+    if (errors.length) {
+      throw new Error(`config.json has problems in ${file}:\n  ${errors.join("\n  ")}\n  Fix the file above and restart.`);
+    }
+    return cfg;
+  }
   const { builtin, effectiveFile, merged } = configPaths();
   const base = builtin ? loadJsonFile<RootConfig>(builtin) : FALLBACK_CONFIG;
   if (merged) {
@@ -276,6 +296,6 @@ export async function loadConfigInfo(): Promise<{ config: RootConfig; paths: Con
 export function writeUserConfig(config: RootConfig): string {
   const file = userConfigFile();
   mkdirSync(join(homedir(), ".vibecoder"), { recursive: true });
-  writeFileSync(file, JSON.stringify(config, null, 2) + "\n", "utf8");
+  writeFileAtomic(file, JSON.stringify(config, null, 2) + "\n");
   return file;
 }

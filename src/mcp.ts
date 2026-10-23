@@ -19,7 +19,7 @@
 // THREAT_MODEL.md. VIBECODER_NO_MCP=1 disables connecting them.
 import { loadConfig } from "./config";
 import type { McpServerSpec, RootConfig } from "./llm/client";
-import { resolvePermissions } from "./permissions";
+import { filterEnv, resolvePermissions } from "./permissions";
 import { readPackageJson } from "./paths";
 import { executeTool, registerTool, type ToolContext } from "./tools/registry";
 import { TOOL_NAME_RE } from "./tools/schema";
@@ -205,7 +205,7 @@ function normalizeInputSchema(s: unknown): Record<string, unknown> {
 export async function connectMcpServer(
   name: string,
   spec: McpServerSpec,
-  opts: { cwd?: string; version?: string; handshakeTimeoutMs?: number } = {},
+  opts: { cwd?: string; version?: string; handshakeTimeoutMs?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<McpClient> {
   const handshakeTimeoutMs = opts.handshakeTimeoutMs ?? 10_000;
   const callTimeoutMs = spec.timeoutMs ?? 30_000;
@@ -213,7 +213,7 @@ export async function connectMcpServer(
   const session: SpawnSession = spawnSession({
     cmd: [spec.command, ...(spec.args ?? [])],
     cwd: opts.cwd,
-    env: { ...process.env, ...spec.env },
+    env: { ...(opts.env ?? process.env), ...spec.env },
     onStderr: (line) => {
       stderrTail.push(line);
       if (stderrTail.length > 20) stderrTail.shift();
@@ -357,16 +357,20 @@ export interface McpConnectReport {
 /** Connect every configured MCP server and register its tools. Never throws:
  *  an unreachable server degrades to an error line so startup survives. */
 export async function connectConfigMcpServers(
-  config: Pick<RootConfig, "mcpServers">,
+  config: Pick<RootConfig, "mcpServers" | "permissions">,
   opts: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ): Promise<McpConnectReport> {
   const report: McpConnectReport = { loaded: [], errors: [] };
   const entries = Object.entries(config.mcpServers ?? {});
   if (!entries.length) return report;
   if ((opts.env ?? process.env).VIBECODER_NO_MCP === "1") return report;
+  const effectiveEnv = filterEnv(
+    (opts.env ?? process.env) as Record<string, string | undefined>,
+    resolvePermissions(config, opts.cwd ?? process.cwd()),
+  );
   for (const [name, spec] of entries) {
     try {
-      const client = await connectMcpServer(name, spec, { cwd: opts.cwd });
+      const client = await connectMcpServer(name, spec, { cwd: opts.cwd, env: effectiveEnv });
       const reg = registerMcpClient(client);
       report.loaded.push({ name, tools: reg.registered });
       for (const e of reg.errors) report.errors.push({ source: `mcp:${name}`, error: e });

@@ -12,7 +12,7 @@ export interface Permissions {
   network: PermissionNetwork;
   filesystem: PermissionFilesystem;
   workspaceRoot: string;
-  /** When false, API-key-shaped env vars are withheld from spawned children. */
+  /** When false, API-key-shaped env vars are withheld from tool-owned children. */
   exposeSecrets: boolean;
 }
 
@@ -83,6 +83,7 @@ export type PermissionDomain =
   | "shell.exec"
   | "shell.destructive"
   | "shell.network"
+  | "network.tool"
   | "plan.exec"
   | "env.secret"
   | "sandbox.write"
@@ -139,6 +140,10 @@ export function decide(input: {
       const mode = perms?.network ?? "allow";
       if (!reason) return d("network=allow", "allow");
       // network has no "ask" state: allow or refuse.
+      return d(`network=${mode}`, mode === "allow" ? "allow" : "deny");
+    }
+    case "network.tool": {
+      const mode = perms?.network ?? "allow";
       return d(`network=${mode}`, mode === "allow" ? "allow" : "deny");
     }
     case "plan.exec":
@@ -293,7 +298,7 @@ function realPath(abs: string): string {
   return abs;
 }
 
-/** Env var names that look like credentials. Withheld from spawned children
+/** Env var names that look like credentials. Withheld from tool-owned children
  *  unless `permissions.exposeSecrets` is true. */
 const SECRET_NAME = /(KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API_KEY|ACCESS_KEY|PRIVATE_KEY|SESSION|COOKIE|AUTH)/i;
 

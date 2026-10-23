@@ -1,6 +1,32 @@
 import { registerTool, type ToolContext } from "./registry";
+import { networkDenied } from "./network-policy";
 
 const USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const MAX_RESPONSE_BYTES = 1_000_000;
+
+async function readCappedText(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body) return "";
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    while (bytes < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const remaining = maxBytes - bytes;
+      const kept = value.subarray(0, remaining);
+      bytes += kept.byteLength;
+      text += decoder.decode(kept, { stream: bytes < maxBytes });
+      if (kept.byteLength < value.byteLength) break;
+    }
+    text += decoder.decode();
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  return text;
+}
 
 registerTool({
   definition: {
@@ -22,17 +48,25 @@ registerTool({
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const query = String(args.query ?? "").trim();
     if (!query) return "ERROR: query is required";
+    const denied = networkDenied(ctx, "web_search", "DuckDuckGo");
+    if (denied) return denied;
     const maxResults = Math.min(10, Math.max(1, Number(args.maxResults ?? 5) || 5));
+    const controller = new AbortController();
+    const onAbort = () => controller.abort();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    if (ctx.signal?.aborted) controller.abort();
+    else ctx.signal?.addEventListener("abort", onAbort, { once: true });
 
+    try {
     // Use DuckDuckGo Instant Answer API first (clean JSON, no scraping)
     try {
       const instantUrl = `https://api.duckduckgo.com/?q=${encodeURIComponent(query)}&format=json&no_html=1&skip_disambig=1`;
       const instantRes = await fetch(instantUrl, {
         headers: { "User-Agent": USER_AGENT },
-        signal: ctx.signal,
+        signal: controller.signal,
       });
       if (instantRes.ok) {
-        const data = (await instantRes.json()) as Record<string, unknown>;
+        const data = JSON.parse(await readCappedText(instantRes, MAX_RESPONSE_BYTES)) as Record<string, unknown>;
         const abstract = data.Abstract as string | undefined;
         const heading = (data as { Heading?: string }).Heading as string | undefined;
         const image = data.Image as string | undefined;
@@ -75,11 +109,11 @@ registerTool({
       const htmlUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`;
       const htmlRes = await fetch(htmlUrl, {
         headers: { "User-Agent": USER_AGENT },
-        signal: ctx.signal,
+        signal: controller.signal,
       });
       if (!htmlRes.ok) return `ERROR: search failed (HTTP ${htmlRes.status})`;
 
-      const html = await htmlRes.text();
+      const html = await readCappedText(htmlRes, MAX_RESPONSE_BYTES);
       // Parse result links from DuckDuckGo HTML
       const results: Array<{ title: string; url: string; snippet: string }> = [];
       const linkRegex = /<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)<\/a>/gs;
@@ -123,6 +157,10 @@ registerTool({
       return out.join("\n");
     } catch (err: any) {
       return `ERROR: search failed: ${err?.message ?? String(err)}`;
+    }
+    } finally {
+      clearTimeout(timer);
+      ctx.signal?.removeEventListener("abort", onAbort);
     }
   },
 });

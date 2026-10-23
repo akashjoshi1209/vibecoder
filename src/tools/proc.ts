@@ -33,6 +33,8 @@ export interface SpawnCollectOptions {
    * value — the config knob is the project-wide default, this is per call.
    */
   settleGraceMs?: number;
+  /** Stop a noisy child after this many combined stdout/stderr bytes. */
+  maxOutputBytes?: number;
 }
 
 export interface SpawnCollectResult {
@@ -41,6 +43,7 @@ export interface SpawnCollectResult {
   exitCode: number;
   timedOut: boolean;
   aborted: boolean;
+  outputTruncated?: boolean;
 }
 
 /**
@@ -350,8 +353,29 @@ export function spawnCollect(opts: SpawnCollectOptions): Promise<SpawnCollectRes
 
     let stdout = "";
     let stderr = "";
-    child.stdout?.on("data", (d: Buffer) => (stdout += d.toString()));
-    child.stderr?.on("data", (d: Buffer) => (stderr += d.toString()));
+    const requestedOutputBytes = opts.maxOutputBytes ?? 4_000_000;
+    const maxOutputBytes = Math.min(
+      32 * 1024 * 1024,
+      Math.max(1024, Number.isFinite(requestedOutputBytes) ? Math.floor(requestedOutputBytes) : 4_000_000),
+    );
+    let outputBytes = 0;
+    let outputTruncated = false;
+    const appendOutput = (stream: "stdout" | "stderr", chunk: Buffer) => {
+      const available = Math.max(0, maxOutputBytes - outputBytes);
+      const kept = Math.min(available, chunk.byteLength);
+      if (kept) {
+        const decoded = chunk.subarray(0, kept).toString();
+        if (stream === "stdout") stdout += decoded;
+        else stderr += decoded;
+        outputBytes += kept;
+      }
+      if (kept < chunk.byteLength && !outputTruncated) {
+        outputTruncated = true;
+        killProcessTree(child!);
+      }
+    };
+    child.stdout?.on("data", (d: Buffer) => appendOutput("stdout", d));
+    child.stderr?.on("data", (d: Buffer) => appendOutput("stderr", d));
 
     let timedOut = false;
     let aborted = false;
@@ -369,7 +393,10 @@ export function spawnCollect(opts: SpawnCollectOptions): Promise<SpawnCollectRes
       if (spawnError) {
         stderr = (stderr ? stderr + "\n" : "") + `spawn error: ${spawnError}`;
       }
-      resolvePromise({ stdout, stderr, exitCode, timedOut, aborted });
+      if (outputTruncated) {
+        stderr += (stderr ? "\n" : "") + `[stopped after ${maxOutputBytes} output bytes]`;
+      }
+      resolvePromise({ stdout, stderr, exitCode, timedOut, aborted, outputTruncated });
     };
 
     if (opts.timeoutMs && opts.timeoutMs > 0) {

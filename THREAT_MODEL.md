@@ -32,10 +32,11 @@ shows the recent decisions.
 | --- | --- | --- |
 | `shell.destructive` | classified deletions/overwrites (`rm`, `mv`, `dd`, `shred`, `git reset --hard`, `find -delete`, output redirection, …) | `allow` / `ask` / `deny` per config; `ask` throws `ApprovalRequiredError`, the loop prompts a human and re-runs on yes |
 | `shell.network` | classified outbound commands (`curl`, `wget`, `ssh`, `nc`, …) | `allow` / `deny` only — no `ask` |
-| `env.secret` | reading dotenv/credential files through bash | denied unless `exposeSecrets`; `filterEnv` withholds API-key-shaped vars from every spawned child by default |
+| `network.tool` | built-in HTTP/search, network diagnostics, repository clone/install, and git push tools | `permissions.network` is checked and audited before the request |
+| `env.secret` | reading dotenv/credential files through bash | denied unless `exposeSecrets`; tool-owned subprocesses receive filtered credentials unless `exposeSecrets` is enabled. Explicit MCP `env` entries are passed through |
 | `fs.read` / `fs.write` | touching paths outside the workspace when `filesystem: "workspace"` (or `--sandbox`) | resolved + symlink-checked (`realpathSync`) before use |
 | `sandbox.write` | shell redirections writing outside the workspace in sandbox mode | see spec below |
-| `plan.exec` | any mutation while in plan mode | read-only investigation is allowed |
+| `plan.exec` | shell commands outside the read-only command allowlist while in plan mode | common inspection commands are allowed; script interpreters and package/build commands are refused |
 | unlisted domains | anything not in the table | fail closed: `ask` interactively, `deny` unattended |
 
 **Approval semantics.** `ask` means: the tool throws, the agent loop asks the
@@ -60,7 +61,8 @@ Phase 1 (what exists today, enforced on Linux and Windows):
   rewrites these vars unconditionally);
 - secrets are withheld from child processes (unless `expose-secrets`);
 - sandbox mode alone does **not** block the network — pair it with
-  `--no-network` (or `permissions.network: "deny"`) for that.
+  `--no-network` (or `permissions.network: "deny"`). This gates the built-in
+  network tools and classified shell commands, but is not an OS firewall.
 
 Phase 2 (roadmap, Linux only): namespace/seccomp sandboxes (`nsjail` or
 `bwrap`) around shell and search, with a read-only bind of the workspace.
@@ -77,6 +79,9 @@ read the reason line before approving:
 2. **Obfuscation.** Classification is argv/parse based. `curl $(...)`,
    base64-wrapped payloads, or a script that hides its actions from its own
    text defeat the classifiers. This is why `ask` exists.
+   Plan mode uses a read-only shell command allowlist, but project instructions,
+   shell startup files, and explicitly trusted extensions remain outside a
+   kernel-enforced boundary.
 3. **Whatever an approved command invokes.** Approving `make` reviews the
    word "make", not the Makefile. Approving `npm test` reviews the script
    name, not the process tree.
@@ -89,7 +94,11 @@ read the reason line before approving:
 6. **Out-of-band channels.** Anything not mediated by a tool call (network
    stacks of already-approved programs, other processes on the machine) is
    outside this model entirely.
-7. **Extensions are trusted code.** Local plugins (`plugins` in config,
+7. **DNS rebinding.** `fetch_url` rejects local/private IP literals and hostnames
+   that resolve to private or reserved addresses, and rechecks redirect targets.
+   The HTTP stack resolves the hostname again when connecting, so this is a
+   best-effort SSRF filter rather than a network firewall.
+8. **Extensions are trusted code.** Local plugins (`plugins` in config,
    `"vibecoder.extension"` in a project `package.json`, `~/.vibecoder/plugins/`)
    and MCP servers (`config.mcpServers`) run with this process's full
    privileges and expose tools the model calls like built-ins — they are

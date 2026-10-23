@@ -131,7 +131,6 @@ export class OpenAICompatibleProvider implements LLMProvider {
           completionTokens: u.completion_tokens ?? usage?.completionTokens,
           reasoningTokens:
             u.completion_tokens_details?.reasoning_tokens ??
-            u.prompt_tokens_details?.cached_tokens ??
             usage?.reasoningTokens,
         };
         onChunk({ content: "", usage });

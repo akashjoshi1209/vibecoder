@@ -1,6 +1,7 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { writeFileAtomic } from "./atomic-file";
 import type { Message } from "./llm/types";
 
 export interface SessionMeta {
@@ -30,7 +31,7 @@ export interface PendingTask {
   /** The user message that started the unfinished work. */
   request: string;
   /** Why the turn ended. */
-  reason: "max_steps" | "aborted" | "error" | "cost_cap" | "interrupted";
+  reason: "max_steps" | "aborted" | "error" | "cost_cap" | "cost_cap_unavailable" | "interrupted";
   /** Tool calls made during the turn — a proxy for how far it got. */
   toolCalls: number;
   /** Checkpoint id taken at the start of this turn, if one was auto-taken. */
@@ -112,7 +113,7 @@ export function saveSession(s: SessionData): string {
   s.updatedAt = Date.now();
   if (!s.createdAt) s.createdAt = s.updatedAt;
   const f = sessionFile(s.id);
-  writeFileSync(f, JSON.stringify(s, null, 2));
+  writeFileAtomic(f, JSON.stringify(s, null, 2));
   return f;
 }
 
@@ -170,7 +171,7 @@ export function listSessions(): SessionMeta[] {
 }
 
 export function saveLast(s: SessionData): void {
-  writeFileSync(lastFile(), JSON.stringify(s, null, 2));
+  writeFileAtomic(lastFile(), JSON.stringify(s, null, 2));
 }
 
 export function loadLast(): SessionData | null {

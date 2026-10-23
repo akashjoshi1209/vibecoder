@@ -1,5 +1,7 @@
 import { registerTool, type ToolContext } from "./registry";
 import { spawnCollect } from "./spawn";
+import { networkDenied } from "./network-policy";
+import { childEnv } from "./child-env";
 
 /**
  * Tailscale tunnel health check. Reports whether this device is connected
@@ -28,8 +30,10 @@ registerTool({
     },
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
+    const denied = networkDenied(ctx, "tailscale_status", "tailnet status");
+    if (denied) return denied;
     const host = String(args.host ?? "").trim();
-    const env = { ...process.env, NO_COLOR: "1" } as Record<string, string>;
+    const env = childEnv(ctx, { NO_COLOR: "1" });
 
     // Confirm the binary exists. spawnCollect never throws: a missing binary
     // surfaces as a non-zero exit code, which means "not installed" here.
@@ -127,7 +131,9 @@ registerTool({
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const host = String(args.host ?? "").trim();
     if (!host) return "ERROR: host is required";
-    const env = { ...process.env, NO_COLOR: "1" } as Record<string, string>;
+    const denied = networkDenied(ctx, "network_ping", host);
+    if (denied) return denied;
+    const env = childEnv(ctx, { NO_COLOR: "1" });
     const proc = await spawnCollect({
       cmd: ["ping", "-c", "3", "-W", "5", host],
       env,

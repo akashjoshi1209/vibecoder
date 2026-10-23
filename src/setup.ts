@@ -4,7 +4,7 @@
 // --yes it applies sensible free defaults non-interactively.
 import { createInterface } from "node:readline/promises";
 import { stdin as stdinInput, stdout as stdoutOutput } from "node:process";
-import { appendFileSync, existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { deepMerge, loadJsonFile, writeUserConfig, userConfigFile } from "./config";
@@ -14,6 +14,7 @@ import { ollamaBinary, ollamaIsUp, ollamaModels, ollamaBaseUrl } from "./ollama"
 import { hasControllingTty } from "./ui/terminal";
 import type { RootConfig } from "./llm/client";
 import type { RoutingConfig } from "./llm/router";
+import { writeFileAtomic } from "./atomic-file";
 
 const LOCAL_MODEL = "qwen2.5:1.5b";
 
@@ -83,12 +84,20 @@ export async function runSetup(argv: string[]): Promise<number> {
   line("NVIDIA NIM key unlocks the big reasoning model. Both are free tiers.");
   const groqKey = await prompt("GROQ API key (enter or leave empty to skip): ", "", interactive);
   const nvidiaKey = await prompt("NVIDIA API key (enter or leave empty to skip): ", "", interactive);
+  const saferPermissions = await confirm(
+    "Use safer defaults (workspace-only file access, ask before destructive shell commands)?",
+    true,
+    interactive,
+  );
 
   // ── build & write config ────────────────────────────────────────────────────
   const overrides: Record<string, unknown> = {};
   if (useOllama) {
     overrides.provider = "ollama";
     overrides.model = model;
+  }
+  if (saferPermissions) {
+    overrides.permissions = { filesystem: "workspace", destructive: "ask" };
   }
   const base = (builtin ?? {}) as RootConfig;
   const cfg = deepMerge<RootConfig>(base, overrides);
@@ -108,14 +117,17 @@ export async function runSetup(argv: string[]): Promise<number> {
   if (groqKey || nvidiaKey) {
     const envFile = join(homedir(), ".vibecoder", ".env");
     mkdirSync(join(homedir(), ".vibecoder"), { recursive: true });
-    if (groqKey) appendFileSync(envFile, `GROQ_API_KEY=${groqKey}\n`);
-    if (nvidiaKey) appendFileSync(envFile, `NVIDIA_API_KEY=${nvidiaKey}\n`);
-    line(`  keys written to ${envFile} (chmod 600 recommended).`);
+    const updates: Record<string, string> = {};
+    if (groqKey) updates.GROQ_API_KEY = groqKey;
+    if (nvidiaKey) updates.NVIDIA_API_KEY = nvidiaKey;
+    writeEnvUpdates(envFile, updates);
+    line(`  keys written to ${envFile} (restricted file permissions applied where supported).`);
   }
 
   line();
   line("Done. Your customization file:");
   line(`  ${written}`);
+  line(`  permissions: ${saferPermissions ? "safer defaults enabled" : "permissive defaults retained"}`);
   line();
   line("Next:");
   line(`  vibecoder doctor                  # verify install + providers`);
@@ -124,4 +136,27 @@ export async function runSetup(argv: string[]): Promise<number> {
   if (useOllama && !(await ollamaIsUp(ollamaBaseUrl()))) line(`  ollama pull ${model}               # make sure the local model is downloaded`);
   line();
   return 0;
+}
+
+/** Update selected dotenv keys in place, preserving unrelated keys/comments. */
+function writeEnvUpdates(file: string, updates: Record<string, string>): void {
+  let lines: string[] = [];
+  try { lines = readFileSync(file, "utf8").split(/\r?\n/); } catch { /* new file */ }
+  const pending = new Map(Object.entries(updates));
+  const updatedKeys = new Set<string>();
+  const out: string[] = [];
+  for (const line of lines) {
+    const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/);
+    if (match && Object.prototype.hasOwnProperty.call(updates, match[1])) {
+      if (updatedKeys.has(match[1])) continue;
+      updatedKeys.add(match[1]);
+      out.push(`${match[1]}=${JSON.stringify(updates[match[1]])}`);
+      pending.delete(match[1]);
+    } else {
+      out.push(line);
+    }
+  }
+  for (const [key, value] of pending) out.push(`${key}=${JSON.stringify(value)}`);
+  while (out.length && !out[out.length - 1]) out.pop();
+  writeFileAtomic(file, out.join("\n") + "\n", { mode: 0o600 });
 }

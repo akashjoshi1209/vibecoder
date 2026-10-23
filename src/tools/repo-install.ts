@@ -22,6 +22,7 @@ import { resolve } from "./fs-utils";
 import { ApprovalRequiredError, approvalSig } from "./approval";
 import { auditDecision, decide, destructiveReason, type PermissionDomain } from "../permissions";
 import { recordNote } from "../changelog";
+import { childEnv } from "./child-env";
 
 // ── pure: input normalization ─────────────────────────────────────────────────
 
@@ -301,7 +302,7 @@ registerTool({
     if (fsDecision.action === "deny") {
       return `BLOCKED: target "${target}" is outside the allowed workspace (${ctx.permissions?.workspaceRoot}). Choose a directory inside the workspace.`;
     }
-    const netDecision = judge("shell.network", {
+    const netDecision = judge("network.tool", {
       reason: ctx.permissions && ctx.permissions.network !== "allow" ? `git clone ${url}` : null,
     });
     if (netDecision.action === "deny") {
@@ -340,8 +341,7 @@ registerTool({
     }
 
     const env: Record<string, string> = {
-      ...process.env,
-      NO_COLOR: "1",
+      ...childEnv(ctx, { NO_COLOR: "1" }),
       // Never sit on an auth prompt: a private or typo'd repo must fail fast
       // instead of hanging until the timeout.
       GIT_TERMINAL_PROMPT: "0",

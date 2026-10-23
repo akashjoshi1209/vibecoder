@@ -1170,24 +1170,31 @@ async function runPrompt(userInput: string, tui?: TUI): Promise<void> {
     void aborted;
     // Fold the turn's tokens into the session ledger. This was never called, so
     // every turn looked free and /about reported nothing.
-    if (result.usage) {
+    if (result.usage || result.estimatedCostUsd === null) {
       recordCost({
         provider: turnProviderName,
         model: turnModel,
-        inputTokens: result.usage.promptTokens,
-        outputTokens: result.usage.completionTokens,
-        reasoningTokens: result.usage.reasoningTokens,
+        inputTokens: result.usage?.promptTokens ?? 0,
+        outputTokens: result.usage?.completionTokens ?? 0,
+        reasoningTokens: result.usage?.reasoningTokens ?? 0,
+        estimatedCostUsd: result.estimatedCostUsd,
       });
     }
     // Distinguish "the model finished" from "we ran out of road". Only the
     // former should clear the pending marker, and only when the model actually
     // said something - a silent step-limit stop is not a finished task.
-    if (!result.aborted && result.finalText.trim()) {
+    if (!result.aborted && !result.costCapHit && !result.costCapUnavailable && result.finalText.trim()) {
       pendingTask = undefined;
     } else {
       pendingTask = {
         request: userInput,
-        reason: result.aborted ? "aborted" : "max_steps",
+        reason: result.costCapHit
+          ? "cost_cap"
+          : result.costCapUnavailable
+            ? "cost_cap_unavailable"
+            : result.aborted
+              ? "aborted"
+              : "max_steps",
         toolCalls: result.toolCalls,
         at: Date.now(),
       };
@@ -1197,7 +1204,7 @@ async function runPrompt(userInput: string, tui?: TUI): Promise<void> {
     // only a cumulative figure at /about left no way to tell an expensive turn
     // from a cheap one until the fact.
     if (result.usage) {
-      printTurnCost(result.usage, result.toolCalls, { provider: turnProviderName, model: turnModel }, tui);
+      printTurnCost(result.usage, result.toolCalls, result.estimatedCostUsd ?? null, tui);
     }
     // Say when a plan is ready for review. This came from the Node-porting branch,
     // as did the plan-envelope stripping just above: the model wraps a plan in a
@@ -1233,17 +1240,11 @@ async function runPrompt(userInput: string, tui?: TUI): Promise<void> {
 function printTurnCost(
   usage: { promptTokens: number; completionTokens: number; reasoningTokens: number },
   toolCalls: number,
-  pricedAs: { provider: string; model: string },
+  thisTurn: number | null,
   tui?: TUI,
 ): void {
-  const rates = ratesPerMillion(pricedAs.provider, pricedAs.model);
-  const thisTurn =
-    (usage.promptTokens * rates.input +
-      usage.completionTokens * rates.output +
-      usage.reasoningTokens * (rates.reasoning ?? rates.output)) /
-    1e6;
   const s = costSummary();
-  const total = s.totalCostUsd;
+  const total = `$${s.totalCostUsd.toFixed(4)}${s.unknownCostTurns ? ` + ${s.unknownCostTurns} unknown` : ""}`;
   const parts = [
     `in ${usage.promptTokens.toLocaleString()}`,
     `out ${usage.completionTokens.toLocaleString()}`,
@@ -1251,8 +1252,8 @@ function printTurnCost(
   if (usage.reasoningTokens) parts.push(`reason ${usage.reasoningTokens.toLocaleString()}`);
   if (toolCalls) parts.push(`${toolCalls} tool call${toolCalls === 1 ? "" : "s"}`);
   const msg =
-    `${colors.dim}~$${thisTurn.toFixed(4)} this turn (${parts.join(" · ")}) · ` +
-    `session $${total.toFixed(4)} over ${s.turnCount} turn${s.turnCount === 1 ? "" : "s"} · estimate${colors.reset}`;
+    `${colors.dim}${thisTurn === null ? "cost unknown" : `~$${thisTurn.toFixed(4)} this turn`} (${parts.join(" · ")}) · ` +
+    `session ${total} over ${s.turnCount} turn${s.turnCount === 1 ? "" : "s"} · estimate${colors.reset}`;
   if (tui) tui.printToScrollback(msg);
   else process.stdout.write(msg + "\n");
 }
@@ -1263,7 +1264,11 @@ function reportUnfinished(result: { toolCalls: number; aborted: boolean }, tui?:
   const why =
     pendingTask.reason === "aborted"
       ? "was interrupted"
-      : `hit the ${maxSteps}-step limit`;
+      : pendingTask.reason === "cost_cap"
+        ? "stopped at the cost cap"
+        : pendingTask.reason === "cost_cap_unavailable"
+          ? "paused because cost usage could not be verified"
+          : `hit the ${maxSteps}-step limit`;
   const msg =
     `${colors.yellow}⚠ task ${why}${colors.reset} ${colors.dim}after ${result.toolCalls} tool call${result.toolCalls === 1 ? "" : "s"}. ` +
     `The session is saved as unfinished — /diff shows what changed, /revert undoes it, /checkpoint takes a restore point.${colors.reset}`;
