@@ -103,7 +103,7 @@ export async function runDoctor(): Promise<number> {
   if (await up) {
     const models = await ollamaModels(ollamaBaseUrl());
     say(`  server:    running on ${ollamaBaseUrl()}`);
-    say(`  models:    ${models.length ? models.join(", ") : "(none pulled yet — try: ollama pull qwen2.5:1.5b)"}`);
+    say(`  models:    ${models.length ? models.join(", ") : "(none pulled yet — try: ollama pull qwen3.5:9b)"}`);
   } else {
     say(`  server:    not running`);
   }

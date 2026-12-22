@@ -100,7 +100,8 @@ describe("classifier — destructiveReason / networkReason tables", () => {
 });
 
 describe("decide — policy per domain", () => {
-  const allow = resolvePermissions({}, "/ws"); // destructive/network/fs defaults
+  // Explicit allow-all policy: resolvePermissions({}) is fail-closed (ask/deny/workspace).
+  const allow = resolvePermissions({ permissions: { destructive: "allow", network: "allow", filesystem: "full" } }, "/ws");
   const ask = resolvePermissions({ permissions: { destructive: "ask" } }, "/ws");
   const deny = resolvePermissions(
     { permissions: { destructive: "deny", network: "deny", filesystem: "workspace" } },
@@ -180,7 +181,7 @@ describe("audit ring", () => {
   });
 
   test("allows are recorded too — /permissions can show what ran, not only what stopped", () => {
-    const allow = resolvePermissions({}, "/ws");
+    const allow = resolvePermissions({ permissions: { destructive: "allow", network: "allow", filesystem: "full" } }, "/ws");
     checkDestructiveCommand("ls", allow);
     expect(permissionAudit()[0].action).toBe("allow");
   });

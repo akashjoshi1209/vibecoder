@@ -1,5 +1,5 @@
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
-import { mkdtempSync, existsSync } from "node:fs";
+import { mkdtempSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,6 +7,7 @@ import {
   listTasks,
   loadTask,
   nextQueued,
+  cancelTask,
   claimTask,
   markTaskDone,
   markTaskFailed,
@@ -125,5 +126,81 @@ describe("task queue", () => {
     expect(listTasks("queued")).toHaveLength(1);
     expect(listTasks("failed")).toHaveLength(1);
     expect(listTasks("done")).toHaveLength(0);
+  });
+
+  test("result fields survive a queue reload (restart)", () => {
+    const t = makeTask();
+    claimTask(t.id);
+    markTaskDone(t.id, "the final answer", {
+      executionLogs: ["▶ task", "⚡ bash"],
+      durationMs: 123,
+      toolCallSummary: "bash×1",
+    });
+    resetQueueRoot(); // next read re-parses queue.json from disk
+    const done = loadTask(t.id)!;
+    expect(done.status).toBe("done");
+    expect(done.result).toBe("the final answer");
+    expect(done.finalText).toBe("the final answer");
+    expect(done.executionLogs).toEqual(["▶ task", "⚡ bash"]);
+    expect(done.durationMs).toBe(123);
+    expect(done.toolCallSummary).toBe("bash×1");
+    expect(done.completedAt).toBeGreaterThan(0);
+
+    const f = makeTask({ userMessage: "fail me" });
+    claimTask(f.id);
+    markTaskFailed(f.id, "boom", 5, undefined, { executionLogs: ["▶ fail"], durationMs: 9 });
+    resetQueueRoot();
+    const failed = loadTask(f.id)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.error).toBe("boom");
+    expect(failed.failedAt).toBeGreaterThan(0);
+    expect(failed.executionLogs).toEqual(["▶ fail"]);
+    expect(failed.durationMs).toBe(9);
+  });
+
+  test("recovered running task keeps partial logs across restart", () => {
+    const t = makeTask();
+    const forged = {
+      ...t,
+      status: "running",
+      runnerPid: 999999999,
+      executionLogs: ["▶ started", "⚡ bash"],
+      finalText: "",
+      durationMs: 5,
+    };
+    writeFileSync(join(dir, "queue.json"), JSON.stringify([forged], null, 2));
+    resetQueueRoot();
+    expect(resetStale()).toBe(1);
+    const after = loadTask(t.id)!;
+    expect(after.status).toBe("queued");
+    expect(after.executionLogs).toEqual(["▶ started", "⚡ bash"]);
+    expect(after.runnerPid).toBeUndefined();
+    expect(nextQueued()?.id).toBe(t.id);
+  });
+
+  test("cancelled task keeps partial state and is never retried", () => {
+    const t = makeTask();
+    claimTask(t.id);
+    const cancelled = cancelTask(t.id, {
+      finalText: "partial output",
+      executionLogs: ["▶ started"],
+      durationMs: 77,
+      toolCallSummary: "bash×1",
+    });
+    expect(cancelled?.status).toBe("cancelled");
+    resetQueueRoot();
+    const after = loadTask(t.id)!;
+    expect(after.status).toBe("cancelled");
+    expect(after.cancelledAt).toBeGreaterThan(0);
+    expect(after.finalText).toBe("partial output");
+    expect(after.executionLogs).toEqual(["▶ started"]);
+    expect(after.durationMs).toBe(77);
+    expect(after.toolCallSummary).toBe("bash×1");
+    expect(after.runnerPid).toBeUndefined();
+    expect(nextQueued()).toBeNull();
+    expect(claimTask(t.id)).toBeNull();
+    expect(resetStale()).toBe(0);
+    expect(listTasks("cancelled")).toHaveLength(1);
+    expect(cancelTask("missing")).toBeNull();
   });
 });

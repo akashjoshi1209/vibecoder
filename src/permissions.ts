@@ -7,6 +7,19 @@ export type PermissionDestructive = "allow" | "ask" | "deny";
 export type PermissionNetwork = "allow" | "deny";
 export type PermissionFilesystem = "workspace" | "full";
 
+export type PermissionRuleAction = "allow" | "deny";
+
+/** One remembered permission rule from config: `permissions.rules`. `tool` is a
+ *  tool name (bash, bash_background, write_file, edit_file, read_file, ...) or
+ *  omitted/"*" for any; `match` is a glob (`*` = any run of chars) tested
+ *  against the call's subject (shell command, or absolute/relative file path).
+ *  deny always wins; allow only downgrades an "ask" (never a deny setting). */
+export interface PermissionRule {
+  tool?: string;
+  match: string;
+  action: PermissionRuleAction;
+}
+
 export interface Permissions {
   destructive: PermissionDestructive;
   network: PermissionNetwork;
@@ -14,6 +27,7 @@ export interface Permissions {
   workspaceRoot: string;
   /** When false, API-key-shaped env vars are withheld from tool-owned children. */
   exposeSecrets: boolean;
+  rules: PermissionRule[];
 }
 
 /** Structural shape of the `permissions` block in config.json.
@@ -26,18 +40,79 @@ export interface PermissionsConfig {
     network?: PermissionNetwork;
     filesystem?: PermissionFilesystem;
     exposeSecrets?: boolean;
+    rules?: PermissionRule[];
   };
 }
 
 export function resolvePermissions(config: PermissionsConfig, workspaceRoot: string): Permissions {
   const p = config.permissions ?? {};
+  const rules = Array.isArray(p.rules)
+    ? p.rules.filter(
+        (r): r is PermissionRule =>
+          !!r &&
+          typeof r.match === "string" &&
+          r.match.length > 0 &&
+          (r.action === "allow" || r.action === "deny") &&
+          (r.tool === undefined || typeof r.tool === "string"),
+      )
+    : [];
   return {
-    destructive: p.destructive ?? "allow",
-    network: p.network ?? "allow",
-    filesystem: p.filesystem ?? "full",
+    destructive: p.destructive ?? "ask",
+    network: p.network ?? "deny",
+    filesystem: p.filesystem ?? "workspace",
     workspaceRoot,
     exposeSecrets: p.exposeSecrets ?? false,
+    rules,
   };
+}
+
+function globToRegExp(glob: string): RegExp {
+  let out = "";
+  for (let i = 0; i < glob.length; i++) {
+    const ch = glob.charAt(i);
+    if (ch === "\\" && i + 1 < glob.length && /[*?\\]/.test(glob.charAt(i + 1))) {
+      // \* \? \\ match the literal character (used by escapeGlob).
+      out += "\\" + glob.charAt(i + 1);
+      i++;
+      continue;
+    }
+    if (ch === "*") {
+      out += ".*";
+    } else if (ch === "?") {
+      out += ".";
+    } else if (/[.+^${}()|[\]\\]/.test(ch)) {
+      out += "\\" + ch;
+    } else {
+      out += ch;
+    }
+  }
+  return new RegExp(`^${out}$`);
+}
+
+/** Encode a literal string so it matches only itself in a permission rule glob. */
+export function escapeGlob(s: string): string {
+  return s.replace(/[\\*?]/g, "\\$&");
+}
+
+/** First matching rule for a tool call; deny outranks allow regardless of order. */
+export function matchPermissionRule(
+  perms: Permissions | undefined,
+  tool: string | undefined,
+  subject: string | undefined,
+): { action: PermissionRuleAction; rule: PermissionRule } | null {
+  const rules = perms?.rules ?? [];
+  if (!rules.length) return null;
+  const t = (tool ?? "").toLowerCase();
+  const s = subject ?? "";
+  let allow: { action: PermissionRuleAction; rule: PermissionRule } | null = null;
+  for (const rule of rules) {
+    const rt = (rule.tool ?? "*").toLowerCase();
+    if (rt !== "*" && rt !== t) continue;
+    if (!globToRegExp(rule.match).test(s)) continue;
+    if (rule.action === "deny") return { action: "deny", rule };
+    allow = { action: "allow", rule };
+  }
+  return allow;
 }
 
 export function isPathAllowed(path: string, perms: Permissions): boolean {
@@ -118,6 +193,9 @@ export function decide(input: {
   reason?: string | null;
   path?: string;
   interactive?: boolean;
+  /** Tool name + subject (shell command or file path) for config rule matching. */
+  tool?: string;
+  subject?: string;
 }): PermissionDecision {
   const reason = input.reason ?? null;
   const perms = input.perms;
@@ -130,6 +208,11 @@ export function decide(input: {
     at,
     ...extra,
   });
+  const ruleHit = matchPermissionRule(perms, input.tool, input.subject);
+  if (ruleHit?.action === "deny") {
+    return d(`rule:deny /${ruleHit.rule.match}/`, "deny", { tool: input.tool });
+  }
+  const decision = ((): PermissionDecision => {
   switch (input.domain) {
     case "shell.destructive": {
       const mode = perms?.destructive ?? "allow";
@@ -189,6 +272,11 @@ export function decide(input: {
     default:
       return d("policy=unlisted-domain", input.interactive ? "ask" : "deny");
   }
+  })();
+  if (decision.action === "ask" && ruleHit?.action === "allow") {
+    return d(`rule:allow /${ruleHit.rule.match}/`, "allow", { tool: input.tool });
+  }
+  return decision;
 }
 
 /** Live listeners (the run trace) are notified of every audited decision —

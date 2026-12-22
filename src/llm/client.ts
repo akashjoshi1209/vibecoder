@@ -1,14 +1,25 @@
 import type { ChatOptions, LLMProvider, ProviderConfig } from "./types";
 import type { RoutingConfig } from "./router";
+import type { HooksConfig } from "../hooks";
+import type { PermissionRule } from "../permissions";
 import { AnthropicProvider } from "./providers/anthropic";
 import { OpenAICompatibleProvider } from "./providers/openai-compatible";
+import { OllamaProvider } from "./providers/ollama";
 export { loadConfig, configPaths, userConfigFile } from "../config";
 import { loadConfig } from "../config";
+
+export interface DiagnosticsConfig {
+  /** Command run after a successful write_file/edit_file (e.g. a typecheck or
+   *  lint). Its output is appended to the tool result so the agent sees errors
+   *  in the same turn. */
+  command: string;
+  timeoutMs?: number;
+}
 
 export interface QueueConfig {
   /** Absolute or ~-path to the queue JSON. Defaults to ~/.vibecoder/queue.json. */
   file?: string;
-  /** Block destructive shell commands during unattended runs. Default true. */
+  /** Block destructive shell commands during unattended runs. Default false. */
   autoApproveExceptDestructive?: boolean;
   daemonLog?: string;
 }
@@ -32,6 +43,8 @@ export interface McpServerSpec {
 
 export interface RootConfig {
   provider: string;
+  maxSteps?: number;
+  maxTurnTimeMs?: number;
   model: string;
   providers: Record<string, ProviderConfig>;
   routing?: RoutingConfig;
@@ -82,7 +95,14 @@ export interface RootConfig {
      *  *_SECRET, ...) are withheld from spawned child processes so bash cannot
      *  read them. Set true only when a task needs those vars in a subprocess. */
     exposeSecrets?: boolean;
+    /** Remembered allow/deny rules (tool + glob). deny wins; allow only turns an
+     *  "ask" into an allow. */
+    rules?: PermissionRule[];
   };
+  /** Shell hooks run at lifecycle points. Exit 2 blocks beforePrompt/beforeTool. */
+  hooks?: HooksConfig;
+  /** Post-edit diagnostics command appended to write/edit tool results. */
+  diagnostics?: DiagnosticsConfig;
 }
 
 export function createProvider(config: RootConfig, providerName?: string): { provider: LLMProvider; model: string; name: string } {
@@ -90,7 +110,10 @@ export function createProvider(config: RootConfig, providerName?: string): { pro
   const pc = config.providers[name];
   if (!pc) throw new Error(`Unknown provider "${name}". Available: ${Object.keys(config.providers).join(", ")}`);
   let provider: LLMProvider;
-  if (pc.type === "anthropic") {
+  const isOllama = pc.type === "ollama" || /127\.0\.0\.1:11434|localhost:11434/.test(pc.baseURL ?? "");
+  if (isOllama) {
+    provider = new OllamaProvider(pc);
+  } else if (pc.type === "anthropic") {
     provider = new AnthropicProvider(pc);
   } else {
     provider = new OpenAICompatibleProvider(pc);

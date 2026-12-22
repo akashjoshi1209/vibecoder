@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join, dirname } from "node:path";
 import { writeFileAtomic } from "./atomic-file";
 
-export type TaskStatus = "queued" | "running" | "done" | "failed";
+export type TaskStatus = "queued" | "running" | "done" | "failed" | "cancelled";
 
 export interface QueuedTask {
   id: string;
@@ -20,14 +20,29 @@ export interface QueuedTask {
   status: TaskStatus;
   result?: string;
   error?: string;
-  /** Pid of the runner holding the task (locks it against concurrent runners). */
-  runnerPid?: number;
-  startedAt?: number;
-  finishedAt?: number;
+  /** Holds the final outcome of task execution. Populated when task completes
+   *  or fails. Contains the agent's final response text. */
+  finalText?: string;
+  /** Logs of significant events during task execution. */
+  executionLogs?: string[];
+  /** Total execution time in milliseconds. */
+  durationMs?: number;
+  /** Summary of tool calls made during execution. */
+  toolCallSummary?: string;
+  /** Unix ms timestamp when task completed. */
+  completedAt?: number;
+  /** Unix ms timestamp when task failed. */
+  failedAt?: number;
+  /** Unix ms timestamp when task was cancelled by a user. */
+  cancelledAt?: number;
   /** Number of times this task has been attempted (starts at 1, incremented on each retry). */
   attempts?: number;
   /** Unix ms timestamp after which the task may be retried (blocks rapid re-queue loops). */
   retryAfter?: number;
+  /** Pid of the runner holding the task (locks it against concurrent runners). */
+  runnerPid?: number;
+  startedAt?: number;
+  finishedAt?: number;
 }
 
 let _root: string | null = null;
@@ -229,6 +244,7 @@ export function claimTask(id: string): QueuedTask | null {
     const tasks = read();
     const t = tasks.find((x) => x.id === id);
     if (!t) return null;
+    if (t.status === "cancelled") return null;
     if (t.status === "running" && t.runnerPid && processExists(t.runnerPid)) return null;
     t.status = "running";
     t.runnerPid = process.pid;
@@ -253,27 +269,68 @@ export function requeueTask(id: string): QueuedTask | null {
   );
 }
 
-export function markTaskDone(id: string, result: string): QueuedTask | null {
-  return withLock(() => update(id, { status: "done", result, finishedAt: Date.now(), runnerPid: undefined, error: undefined }));
+export function markTaskDone(id: string, result: string, extra: Partial<QueuedTask> = {}): QueuedTask | null {
+  const now = Date.now();
+  return withLock(() =>
+    update(id, {
+      finalText: result,
+      ...extra,
+      status: "done",
+      result,
+      completedAt: now,
+      finishedAt: now,
+      runnerPid: undefined,
+      error: undefined,
+    }),
+  );
 }
 
-export function markTaskFailed(id: string, error: string, attempts?: number, retryAfter?: number): QueuedTask | null {
-  return withLock(() => update(id, { status: "failed", error, finishedAt: Date.now(), runnerPid: undefined, attempts, retryAfter }));
+export function markTaskFailed(
+  id: string,
+  error: string,
+  attempts?: number,
+  retryAfter?: number,
+  extra: Partial<QueuedTask> = {},
+): QueuedTask | null {
+  return withLock(() => update(id, { ...extra, status: "failed", error, failedAt: Date.now(), finishedAt: Date.now(), runnerPid: undefined, attempts, retryAfter }));
 }
 
-export function markTaskRetry(id: string, attempts: number): QueuedTask | null {
+export function markTaskRetry(id: string, attempts: number, extra: Partial<QueuedTask> = {}): QueuedTask | null {
   const now = Date.now();
   const backoffMs = Math.min(300_000, 30_000 * Math.pow(2, attempts - 1)); // 30s base, doubling, cap 5min
   // Keep status "failed", not "queued": nextQueued() only honours retryAfter for
   // failed tasks, so a queued task would be picked up again immediately and the
   // backoff would never take effect.
   return withLock(() => update(id, {
+    ...extra,
     status: "failed",
     runnerPid: undefined,
     error: undefined,
     attempts,
     retryAfter: now + backoffMs,
   }));
+}
+
+/** Mark a task cancelled, keeping any partial state (logs, finalText, duration)
+ *  the runner or caller passes along. Cancelled tasks are never retried. */
+export function cancelTask(id: string, partial: Partial<QueuedTask> = {}): QueuedTask | null {
+  return withLock(() => {
+    const tasks = read();
+    const idx = tasks.findIndex((t) => t.id === id);
+    if (idx === -1) return null;
+    const now = Date.now();
+    tasks[idx] = {
+      ...tasks[idx],
+      ...partial,
+      status: "cancelled",
+      cancelledAt: now,
+      finishedAt: now,
+      runnerPid: undefined,
+      retryAfter: undefined,
+    };
+    write(tasks);
+    return tasks[idx];
+  });
 }
 
 /** Return queued/running-after-crash tasks back to "queued" (on daemon startup).

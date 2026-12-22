@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { classifyMessage, ModelRouter, type RoutingConfig } from "./router";
+import { classifyMessage, ModelRouter, modelsForProvider, type RoutingConfig } from "./router";
 import type { RootConfig } from "./client";
 
 function config(routingOverride?: Partial<RoutingConfig>, strategy: "keyword" | "hybrid" = "hybrid"): RootConfig {
@@ -37,6 +37,33 @@ function config(routingOverride?: Partial<RoutingConfig>, strategy: "keyword" | 
   };
 }
 
+describe("modelsForProvider", () => {
+  test("keeps each side's configured model when it already lives on the chosen provider", () => {
+    const cfg = config({
+      chatProvider: "groq",
+      chatModel: "qwen/qwen3.8-27b",
+      heavyProvider: "groq",
+      heavyModel: "openai/gpt-oss-120b",
+    });
+    expect(modelsForProvider(cfg, "groq", "qwen/qwen3.8-27b")).toEqual({
+      chat: "qwen/qwen3.8-27b",
+      heavy: "openai/gpt-oss-120b",
+    });
+  });
+
+  test("falls back to the provider default for sides configured on another provider", () => {
+    const cfg = config();
+    expect(modelsForProvider(cfg, "nvidia", "nvidia/nemotron-3-ultra-550b-a55b")).toEqual({
+      chat: "nvidia/nemotron-3-ultra-550b-a55b",
+      heavy: "nvidia/nemotron-3-ultra-550b-a55b",
+    });
+    expect(modelsForProvider(cfg, "groq", "qwen/qwen3.8-27b")).toEqual({
+      chat: "qwen/qwen3.8-27b",
+      heavy: "qwen/qwen3.8-27b",
+    });
+  });
+});
+
 describe("classifyMessage", () => {
   test("chat: greetings", () => {
     for (const t of ["hi", "hello!", "hey", "good morning", "yo", "sup"]) expect(classifyMessage(t)).toBe("chat");
@@ -70,6 +97,17 @@ describe("classifyMessage", () => {
       "analyze the architecture of this repo",
       "help me write a test for this module",
       "install sqlite and configure it",
+    ]) {
+      expect(classifyMessage(t)).toBe("heavy");
+    }
+  });
+
+  test("heavy: explicit tool requests", () => {
+    for (const t of [
+      "Use the todo_write tool now: set todos to [{content:'alpha'}]",
+      "call bash_background to start the dev server",
+      "run the task tool with two prompts",
+      "use the tools to inspect this folder",
     ]) {
       expect(classifyMessage(t)).toBe("heavy");
     }
@@ -172,6 +210,14 @@ describe("ModelRouter.resolve", () => {
     expect(r.isHeavy(await r.resolve("hi", "chat"))).toBe(false);
   });
 
+  test("isHeavy stays side-based when chat and heavy are pinned to the same model", async () => {
+    const r = new ModelRouter(config(), limits);
+    expect(r.setChat("ollama", "qwen3.5:0.8b")).toBe(true);
+    expect(r.setHeavy("ollama", "qwen3.5:0.8b")).toBe(true);
+    expect(r.isHeavy(await r.resolve("hi", "chat"))).toBe(false);
+    expect(r.isHeavy(await r.resolve("hi", "heavy"))).toBe(true);
+  });
+
   test("resolveOffline routes to the configured offline model", async () => {
     const r = new ModelRouter(config({ offlineProvider: "ollama", offlineModel: "qwen2.5:1.5b" }), limits);
     const res = r.resolveOffline("hello, are we offline?");
@@ -191,10 +237,83 @@ describe("ModelRouter.resolve", () => {
     expect(res.model).toBe("qwen/qwen3.8-27b");
   });
 
+  test("setChat/setHeavy honor a model that is not in the provider's static list", async () => {
+    const r = new ModelRouter(config(), limits);
+    expect(r.setChat("ollama", "qwen3.5:0.8b")).toBe(true);
+    expect(r.setHeavy("ollama", "qwen3.5:0.8b")).toBe(true);
+    const res = await r.resolve("hi", "heavy");
+    expect(res.providerName).toBe("ollama");
+    expect(res.model).toBe("qwen3.5:0.8b");
+  });
+
   test("resolveOffline falls back to chat side when offline provider missing", () => {
     const r = new ModelRouter(config({ offlineProvider: "nope" }), limits);
     const res = r.resolveOffline("hello");
     expect(res.offline).toBe(true);
     expect(res.providerName).toBe("groq");
+  });
+});
+
+describe("ModelRouter.fallbackSide", () => {
+  const limits = { maxInputTokens: 5000, maxInputTokensPerMinute: 6500 };
+  const sideRefs = (r: ModelRouter) => {
+    const names = r.names();
+    const off = r.offlineIdentity();
+    return {
+      heavy: { providerName: names.heavy, model: r.heavyIdentity().model },
+      chat: { providerName: names.chat, model: r.chatIdentity().model },
+      offline: off ? { providerName: off.provider, model: off.model } : null,
+    };
+  };
+
+  test("single side: returns the other cloud side first, offline last", () => {
+    const r = new ModelRouter(config(), limits);
+    const s = sideRefs(r);
+    expect(r.fallbackSide(s.heavy)).toMatchObject(s.chat);
+    expect(r.fallbackSide(s.chat)).toMatchObject(s.heavy);
+  });
+
+  test("a list of tried sides is never handed back: heavy → chat → offline", () => {
+    const r = new ModelRouter(config({ offlineProvider: "ollama", offlineModel: "qwen2.5:1.5b" }), limits);
+    const s = sideRefs(r);
+    const heavy = { providerName: s.heavy.providerName, model: s.heavy.model };
+    const chat = { providerName: s.chat.providerName, model: s.chat.model };
+    const off = s.offline!;
+    // heavy failed → chat
+    expect(r.fallbackSide([heavy])).toMatchObject(chat);
+    // heavy and chat failed → the local model, not heavy again
+    expect(r.fallbackSide([heavy, chat])).toMatchObject(off);
+    // everything tried → nothing left
+    expect(r.fallbackSide([heavy, chat, off])).toBeNull();
+  });
+
+  test("each candidate carries its own side's token limits", () => {
+    const withLimits = config();
+    withLimits.routing = {
+      ...withLimits.routing!,
+      heavyMaxInputTokens: 24000,
+      heavyMaxInputTokensPerMinute: 10000,
+      offlineProvider: "ollama",
+      offlineModel: "qwen2.5:1.5b",
+    };
+    const r = new ModelRouter(withLimits, limits);
+    const s = sideRefs(r);
+    expect(r.fallbackSide(s.chat)).toMatchObject({
+      providerName: "nvidia",
+      model: "nvidia/nemotron-3-ultra-550b-a55b",
+      maxInputTokens: 24000,
+      maxInputTokensPerMinute: 10000,
+    });
+    expect(r.fallbackSide(s.heavy)).toMatchObject({
+      providerName: "groq",
+      model: "qwen/qwen3.8-27b",
+      maxInputTokens: 5000,
+      maxInputTokensPerMinute: 6500,
+    });
+    // Local last resort: no per-minute pacing, and the heavy budget so a heavy
+    // task's history survives the switch.
+    const off = r.fallbackSide([s.heavy, s.chat]);
+    expect(off).toMatchObject({ providerName: "ollama", model: "qwen2.5:1.5b", maxInputTokens: 24000 });
+    expect(off?.maxInputTokensPerMinute).toBeUndefined();
   });
 });

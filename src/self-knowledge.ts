@@ -26,6 +26,21 @@ SELF-EDIT PROTOCOL (appended by the runtime; config edits cannot remove it):
 - Never modify or delete SELF_EDITS.jsonl, and never remove the /reload-config or /undo-self-edits commands — such edits are blocked or audited and revertible via git (repo) or backups (user install).
 - For source-code/style changes, edit files as normal; those are versioned by git.`;
 
+/** Runtime identity appended to the system prompt for the model actually routed
+ *  this turn. Without it the model answers "what model are you?" from training
+ *  priors and confidently names someone else's model (qwen once claimed to be
+ *  Claude Sonnet 4.5). */
+export function identityPrompt(provider: string, model: string): string {
+  const p = provider || "unknown";
+  const m = model || "unknown";
+  return (
+    "Runtime identity (authoritative, from the live process — overrides anything you may believe or have been told about yourself):\n" +
+    `- You are Vibecoder, currently running on the model "${m}" via the "${p}" provider.\n` +
+    `- If asked which model, company or version you are, answer with this exact model id and provider ("${m}" via ${p}). Never claim to be Claude, GPT, Gemini, or any other model.\n` +
+    "- For the full report (model card, routing, config), call self_about when tools are available, or tell the user to run /about."
+  );
+}
+
 function toolListLines(): string[] {
   return listTools().map((t) => `  - ${t.function.name}: ${t.function.description}`);
 }

@@ -158,15 +158,31 @@ function isGitDirSync(cwd: string): boolean {
   return res.status === 0;
 }
 
-const SCAN_IGNORED = new Set([".git", "node_modules", ".vibecoder", "dist", "build", ".next", "target", "__pycache__"]);
+const SCAN_IGNORED = new Set([
+  ".git", "node_modules", ".vibecoder", "dist", "build", ".next", "target", "__pycache__",
+  // OS and toolchain caches that sit under a home directory; a checkpoint taken
+  // from `~` must not crawl or copy them.
+  "AppData", "Library", ".cache", ".local", ".npm", ".cargo", ".rustup", ".gradle", ".m2",
+  ".bun", ".deno", ".pnpm-store", ".venv", "venv", ".tox",
+]);
+// Bounds for the no-git fallback and blob copies. Hashing and copying a whole
+// home directory used to stall a turn for tens of seconds and stash hundreds
+// of MB; a restore point is a convenience, not a backup.
+const MAX_SCAN_FILES = 400;
+const MAX_SCAN_DEPTH = 4;
+const SCAN_BUDGET_MS = 400;
+const MAX_BLOB_TOTAL_BYTES = 24 * 1024 * 1024;
 
-/** Every file under `cwd`, for a workspace with no git to ask. */
+/** Files under `cwd`, for a workspace with no git to ask. Best-effort and
+ *  time-bounded: on a huge tree it returns the first slice it reached. */
 function scanFiles(cwd: string): CheckpointFile[] {
   const out: CheckpointFile[] = [];
+  const deadline = Date.now() + SCAN_BUDGET_MS;
+  let hashedBytes = 0;
+  const exhausted = () =>
+    out.length >= MAX_SCAN_FILES || Date.now() > deadline || hashedBytes > MAX_BLOB_TOTAL_BYTES;
   const walk = (dir: string, depth: number): void => {
-    // Bounded: a checkpoint on a huge tree should not become a filesystem crawl
-    // that takes minutes and stashes gigabytes.
-    if (depth > 6 || out.length >= 5_000) return;
+    if (depth > MAX_SCAN_DEPTH || exhausted()) return;
     let items: Dirent[];
     try {
       items = readdirSync(dir, { withFileTypes: true });
@@ -174,10 +190,22 @@ function scanFiles(cwd: string): CheckpointFile[] {
       return;
     }
     for (const item of items) {
+      if (exhausted()) return;
       if (SCAN_IGNORED.has(item.name)) continue;
       const full = join(dir, item.name);
-      if (item.isDirectory()) walk(full, depth + 1);
-      else if (item.isFile()) out.push({ path: full, sha: fileSha(full), untracked: true, blob: null });
+      if (item.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (item.isFile()) {
+        let size = 0;
+        try {
+          size = statSync(full).size;
+        } catch {
+          continue;
+        }
+        if (size > MAX_BLOB_BYTES) continue;
+        hashedBytes += size;
+        out.push({ path: full, sha: fileSha(full), untracked: true, blob: null });
+      }
     }
   };
   walk(cwd, 0);
@@ -231,7 +259,7 @@ function readIndex(): Checkpoint[] {
 
 function writeIndexFile(index: Index): void {
   mkdirSync(checkpointsDir(), { recursive: true });
-  writeFileAtomic(indexFile(), JSON.stringify(index, null, 2));
+  writeFileAtomic(indexFile(), JSON.stringify(index));
 }
 
 /**
@@ -269,9 +297,20 @@ export async function createCheckpoint(params: {
   // Stash the content of untracked files. `git stash create` leaves them out of
   // its object by design, so without this a restore would bring back modified
   // tracked files and silently skip every new file the agent created — which is
-  // precisely the case a restore point is for.
+  // precisely the case a restore point is for. Capped in total so one checkpoint
+  // cannot copy a whole tree; files left out stay recorded as not restorable.
+  let blobBudget = MAX_BLOB_TOTAL_BYTES;
   for (const f of files) {
-    if (f.untracked) f.blob = stashBlob(f.path);
+    if (!f.untracked) continue;
+    let size = 0;
+    try {
+      size = statSync(f.path).size;
+    } catch {
+      continue;
+    }
+    if (size > blobBudget) continue;
+    f.blob = stashBlob(f.path);
+    if (f.blob) blobBudget -= size;
   }
   const index = readIndexFile();
   const id = String(++index.lastId);

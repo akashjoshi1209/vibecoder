@@ -50,13 +50,20 @@ export function ollamaBinary(): string | null {
     "/usr/local/bin/ollama",
     "/usr/bin/ollama",
     "/usr/local/go/bin/ollama",
+    "C:\\\\Users\\\\" + (process.env.USERNAME || "user") + "\\\\AppData\\\\Local\\\\Programs\\\\Ollama\\\\ollama.exe",
+    "C:\\\\Program Files\\\\Ollama\\\\ollama.exe",
   ];
   for (const p of absolutes) if (existsSync(p)) return p;
-  const pathDirs = (process.env.PATH ?? "").split(":");
+  const pathDirs = (process.env.PATH ?? "").split(process.platform === "win32" ? ";" : ":");
   for (const dir of pathDirs) {
     if (!dir) continue;
-    const candidate = `${dir.replace(/\/+$/, "")}/ollama`;
-    if (existsSync(candidate)) return candidate;
+    const base = dir.replace(/[\\/]+$/, "");
+    for (const name of process.platform === "win32" ? ["ollama.exe", "ollama"] : ["ollama"]) {
+      const candidate = `${base}\\${name}`;
+      if (existsSync(candidate)) return candidate;
+    }
+    const unixCandidate = `${base}/ollama`;
+    if (existsSync(unixCandidate)) return unixCandidate;
   }
   return null;
 }
@@ -94,7 +101,7 @@ export async function ensureOllamaServe(opts: OllamaEnsureOptions = {}): Promise
     const msg =
       "ollama not found — offline chat/planning unavailable\n" +
       "  → install it:  https://ollama.com  (or run:  curl -fsSL https://ollama.com/install.sh | sh)\n" +
-      "  → pull the local model:  ollama pull qwen2.5:1.5b\n" +
+      "  → pull the local model:  ollama pull qwen3.5:9b\n" +
       "  → or go online-only: ensure connectivity reaches a provider and GROQ_API_KEY (or another key) is set";
     log(msg);
     return { running: false, started: false, error: msg };
@@ -123,7 +130,7 @@ export async function ensureOllamaServe(opts: OllamaEnsureOptions = {}): Promise
   const msg =
     "ollama serve started but did not respond in time (is it stuck?)\n" +
     "  → check it with:  ollama list\n" +
-    "  → pull the configured model:  ollama pull qwen2.5:1.5b\n" +
+    "  → pull the configured model:  ollama pull qwen3.5:9b\n" +
     "  → or set GROQ_API_KEY so online providers stay available while ollama is down";
   log(msg);
   return { running: false, started: true, error: msg };

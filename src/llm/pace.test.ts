@@ -36,6 +36,29 @@ describe("RatePacer", () => {
     expect(overHalf).toBe(60_000);
   });
 
+  test("first request never sleeps, even when it exceeds the cap", () => {
+    const p = new RatePacer(6500);
+    expect(p.waitMs(9000)).toBe(0);
+  });
+
+  test("a single request larger than the cap is not delayed when history exists", () => {
+    const p = new RatePacer(6500, 60_000, () => 0);
+    p.record(9000);
+    expect(p.waitMs(9000)).toBe(0);
+  });
+
+  test("waits only until enough old usage ages out of the window", () => {
+    let now = 0;
+    const p = new RatePacer(10_000, 60_000, () => now);
+    p.record(6000);
+    now = 10_000;
+    expect(p.waitMs(4000)).toBe(0);
+    // 6000 + 6000 > 10000: must wait until the 6000 record at t=0 expires.
+    expect(p.waitMs(6000)).toBe(50_000);
+    now += 50_000;
+    expect(p.waitMs(6000)).toBe(0);
+  });
+
   test("paceWait with zero delay resolves immediately", async () => {
     const p = new RatePacer(7000);
     p.record(1000);

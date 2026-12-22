@@ -210,3 +210,40 @@ describe("runAgent — summarizing compaction", () => {
     expect(result.finalText).toBe("done");
   });
 });
+
+describe("runAgent — failed compaction does not eat the per-minute budget", () => {
+  test("a failed summarizer call is not recorded into the rate pacer", async () => {
+    // Foldable history big enough to trip a 800 ITPM cap's watermark, with a
+    // summarizer that fails. Recording the failed call into the pacer would
+    // make the following main request sleep out the whole 60s window.
+    const bigResult = "result ".repeat(600); // ~1200 estimated tokens
+    const history: Message_[] = [
+      { role: "user", content: "fix the bug" },
+      {
+        role: "assistant",
+        content: "",
+        tool_calls: [{ id: "c1", name: "compaction_probe", arguments: JSON.stringify({ msg: "x" }) }],
+      },
+      { role: "tool", content: bigResult, tool_call_id: "c1", name: "compaction_probe" },
+      { role: "user", content: "go on" },
+    ];
+    const { provider, summarizerCalls } = scripted([finalStep("done")], { summarizerThrows: true });
+    const startedAt = Date.now();
+    const result = await runAgent(
+      {
+        provider,
+        systemPrompt: "test",
+        model: "test",
+        noTools: true,
+        initialMessages: history,
+        toolCtx,
+        maxInputTokensPerMinute: 800,
+      },
+      { maxSteps: 2 },
+    );
+    const elapsed = Date.now() - startedAt;
+    expect(result.finalText).toBe("done");
+    expect(summarizerCalls.length).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(3000);
+  }, 10_000);
+});

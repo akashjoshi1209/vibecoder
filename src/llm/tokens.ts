@@ -23,6 +23,8 @@ export function estimateMessageTokens(m: Message): number {
   let total = MSG_OVERHEAD;
   if (m.content) total += estimateTokens(m.content);
   if (m.tool_calls && m.tool_calls.length) total += estimateTokens(JSON.stringify(m.tool_calls));
+  // Flat per-image estimate; the base64 payload itself must not be counted as text.
+  if (m.images && m.images.length) total += m.images.length * 800;
   return total;
 }
 

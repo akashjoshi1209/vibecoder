@@ -59,6 +59,20 @@ describe("KeyParser", () => {
     expect(p.finalize().map((e) => e.kind)).toEqual(["esc"]);
   });
 
+  test("bracketed paste arrives as one paste event, even split across chunks", () => {
+    const p = new KeyParser();
+    const start = [...Buffer.from("\x1b[200~")];
+    const end = [...Buffer.from("\x1b[201~")];
+    expect(p.feed([...start, ...Buffer.from("line1\nline2")])).toEqual([]);
+    const done = p.feed([...Buffer.from(" more"), ...end]);
+    expect(done).toEqual([{ kind: "paste", text: "line1\nline2 more" }]);
+  });
+
+  test("Shift+Enter variants map to newline", () => {
+    expect(events([0x1b, 0x5b, 0x31, 0x33, 0x3b, 0x32, 0x75]).map((e) => e.kind)).toEqual(["newline"]);
+    expect(events([0x1b, 0x5b, 0x32, 0x37, 0x3b, 0x32, 0x3b, 0x31, 0x33, 0x7e]).map((e) => e.kind)).toEqual(["newline"]);
+  });
+
   test("chars after ESC", () => {
     // ESC then 'q'
     const p = new KeyParser();
@@ -107,6 +121,10 @@ describe("displayWidth / wrapText", () => {
   });
   test("wrap splits newlines", () => {
     expect(wrapText("a\nb", 10)).toEqual(["a", "b"]);
+  });
+  test("box-drawing dashes are single width so a separator stays on one row", () => {
+    expect(displayWidth("─".repeat(20))).toBe(20);
+    expect(wrapText("─".repeat(20), 20)).toEqual(["─".repeat(20)]);
   });
 });
 

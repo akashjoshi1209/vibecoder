@@ -4,7 +4,7 @@
 // a file to take full ownership (that file is used exactly as-is, no merge).
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { RootConfig } from "./llm/client";
 import { resolvePackageFile } from "./paths";
 import { writeFileAtomic } from "./atomic-file";
@@ -66,6 +66,16 @@ export const FALLBACK_CONFIG: RootConfig = {
    *  and tail (summary). Raise this for monorepo builds and full test runs.
    *  VIBECODER_MAX_OUTPUT overrides it per-run. */
   maxToolOutputChars: 30000,
+  /** Maximum number of steps the agent will execute in a single turn. Default 40.
+   *  Set to a lower value to limit agent work per turn; set to null/undefined to use
+   *  the default. Does not include the system prompt or the first user message.
+   *  Does not count toward maxCostUsd. */
+  maxSteps: 40,
+  /** Maximum time in milliseconds a single turn may run before being terminated.
+   *  Set to a positive number to enable a time limit; set to null to disable the
+   *  timeout entirely. Does not count time spent waiting for human approval.
+   *  Does not count toward maxCostUsd. */
+  maxTurnTimeMs: undefined,
 };
 
 export function userConfigFile(): string {
@@ -140,6 +150,9 @@ export function validateConfig(cfg: unknown): string[] {
       } else if (!models.every((m: unknown) => typeof m === "string")) {
         errors.push(`providers."${name}".models must all be strings`);
       }
+      if (pc.contextLength !== undefined && pc.contextLength !== null && (typeof pc.contextLength !== "number" || !Number.isInteger(pc.contextLength) || pc.contextLength < 1)) {
+        errors.push(`providers."${name}".contextLength must be a positive integer in tokens (Ollama num_ctx; omit for the default)`);
+      }
     }
     if (isPlainObject(o.routing)) {
       for (const key of ["chatProvider", "heavyProvider", "offlineProvider"] as const) {
@@ -177,6 +190,12 @@ export function validateConfig(cfg: unknown): string[] {
   if (o.maxCostUsd !== undefined && (typeof o.maxCostUsd !== "number" || !isFinite(o.maxCostUsd) || o.maxCostUsd < 0)) {
     errors.push("config.maxCostUsd must be a non-negative number (e.g. 5 for a $5 cap)");
   }
+  if (o.maxSteps !== undefined && o.maxSteps !== null && (typeof o.maxSteps !== "number" || !Number.isInteger(o.maxSteps) || o.maxSteps < 1)) {
+    errors.push("config.maxSteps must be a positive integer (e.g. 40; omit or null uses the default 40)");
+  }
+  if (o.maxTurnTimeMs !== undefined && o.maxTurnTimeMs !== null && (typeof o.maxTurnTimeMs !== "number" || !Number.isInteger(o.maxTurnTimeMs) || o.maxTurnTimeMs < 1)) {
+    errors.push("config.maxTurnTimeMs must be a positive integer in milliseconds (omit or null disables the timeout)");
+  }
   if (o.permissions !== undefined) {
     if (!isPlainObject(o.permissions)) {
       errors.push("config.permissions must be an object");
@@ -194,6 +213,66 @@ export function validateConfig(cfg: unknown): string[] {
       if (p.exposeSecrets !== undefined && typeof p.exposeSecrets !== "boolean") {
         errors.push("config.permissions.exposeSecrets must be true or false");
       }
+      if (p.rules !== undefined) {
+        if (!Array.isArray(p.rules)) {
+          errors.push("config.permissions.rules must be an array of { tool?, match, action }");
+        } else {
+          p.rules.forEach((r: unknown, i: number) => {
+            const rule = r as Record<string, unknown> | null;
+            if (!isPlainObject(rule)) {
+              errors.push(`config.permissions.rules[${i}] must be an object`);
+              return;
+            }
+            if (rule.action !== "allow" && rule.action !== "deny") {
+              errors.push(`config.permissions.rules[${i}].action must be "allow" or "deny"`);
+            }
+            if (typeof rule.match !== "string" || !rule.match) {
+              errors.push(`config.permissions.rules[${i}].match must be a non-empty glob string`);
+            }
+            if (rule.tool !== undefined && typeof rule.tool !== "string") {
+              errors.push(`config.permissions.rules[${i}].tool must be a string when set`);
+            }
+          });
+        }
+      }
+    }
+  }
+  if (o.hooks !== undefined) {
+    if (!isPlainObject(o.hooks)) {
+      errors.push("config.hooks must be an object mapping event names to hook arrays");
+    } else {
+      const kinds = ["beforePrompt", "beforeTool", "afterTool", "afterStep", "onFinish"];
+      for (const [kind, list] of Object.entries(o.hooks as Record<string, unknown>)) {
+        if (!kinds.includes(kind)) {
+          errors.push(`config.hooks."${kind}" is not a known hook event (${kinds.join(", ")})`);
+          continue;
+        }
+        if (!Array.isArray(list)) {
+          errors.push(`config.hooks.${kind} must be an array of { command, matcher?, timeoutMs? }`);
+          continue;
+        }
+        list.forEach((h: unknown, i: number) => {
+          const hook = h as Record<string, unknown> | null;
+          if (!isPlainObject(hook) || typeof hook.command !== "string" || !hook.command.trim()) {
+            errors.push(`config.hooks.${kind}[${i}].command must be a non-empty string`);
+            return;
+          }
+          if (hook.matcher !== undefined && typeof hook.matcher !== "string") {
+            errors.push(`config.hooks.${kind}[${i}].matcher must be a regex string when set`);
+          }
+          if (hook.timeoutMs !== undefined && (typeof hook.timeoutMs !== "number" || !Number.isFinite(hook.timeoutMs) || hook.timeoutMs < 1)) {
+            errors.push(`config.hooks.${kind}[${i}].timeoutMs must be a positive number`);
+          }
+        });
+      }
+    }
+  }
+  if (o.diagnostics !== undefined) {
+    const dg = o.diagnostics as Record<string, unknown> | null;
+    if (!isPlainObject(dg) || typeof dg.command !== "string" || !dg.command.trim()) {
+      errors.push("config.diagnostics must be an object with a non-empty command string");
+    } else if (dg.timeoutMs !== undefined && (typeof dg.timeoutMs !== "number" || !Number.isFinite(dg.timeoutMs) || dg.timeoutMs < 1)) {
+      errors.push("config.diagnostics.timeoutMs must be a positive number");
     }
   }
   if (o.plugins !== undefined) {
@@ -283,6 +362,14 @@ export async function loadConfig(path?: string): Promise<RootConfig> {
     }
     return mergedCfg;
   }
+  // Even the unmerged built-in file is validated: a bad shipped config would
+  // otherwise only surface as a runtime crash deep inside the provider layer.
+  const baseErrors = validateConfig(base);
+  if (baseErrors.length) {
+    throw new Error(
+      `config.json has problems that would crash vibecoder${builtin ? ` in ${builtin}` : ""}:\n  ${baseErrors.join("\n  ")}\n  Fix the file above and restart.`,
+    );
+  }
   return base;
 }
 
@@ -295,7 +382,9 @@ export async function loadConfigInfo(): Promise<{ config: RootConfig; paths: Con
 /** Write (or rewrite) the user config file, creating ~/.vibecoder. */
 export function writeUserConfig(config: RootConfig): string {
   const file = userConfigFile();
-  mkdirSync(join(homedir(), ".vibecoder"), { recursive: true });
+  // userConfigFile() honors VIBECODER_SESSION_DIR, so create the directory that
+  // actually holds `file` rather than assuming ~/.vibecoder.
+  mkdirSync(dirname(file), { recursive: true });
   writeFileAtomic(file, JSON.stringify(config, null, 2) + "\n");
   return file;
 }

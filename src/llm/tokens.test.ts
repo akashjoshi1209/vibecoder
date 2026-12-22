@@ -107,6 +107,14 @@ describe("trimMessages", () => {
     expect(out[0].content).toContain("[trimmed]");
   });
 
+  test("attached images add a flat per-image token estimate, not the base64 length", () => {
+    const textOnly = estimateMessagesTokens([msg("user", "describe")]);
+    const withImage = estimateMessagesTokens([
+      msg("user", "describe", { images: ["data:image/png;base64," + "A".repeat(40000)] }),
+    ]);
+    expect(withImage - textOnly).toBe(800);
+  });
+
   test("never breaks tool_use/tool_result pairing when dropping old messages", () => {
     const messages: Message[] = [
       msg("system", "sys"),

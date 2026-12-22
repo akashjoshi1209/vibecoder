@@ -111,11 +111,16 @@ function splitSegments(src: string): string[] {
     if (c === "'" || c === '"') { quote = c; cur += c; continue; }
     if (c === "\\") { cur += c + (src[++i] ?? ""); continue; }
     if (c === "\n" || c === ";" || c === "|") {
+      // `>|` is bash's clobber redirect, not a pipe: keep it in the segment so
+      // redirect resolution sees the target instead of a bogus next command.
+      if (c === "|" && cur.endsWith(">")) { cur += c; continue; }
       if (cur.trim()) segs.push(cur);
       cur = "";
       continue;
     }
     if (c === "&") {
+      // `2>&1`, `>&2`, `&>file` and `&>>file` are redirections, not separators.
+      if (cur.endsWith(">") || src[i + 1] === ">") { cur += c; continue; }
       if (cur.trim()) segs.push(cur);
       cur = "";
       // skip the second & of &&

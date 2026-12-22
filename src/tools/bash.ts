@@ -160,7 +160,9 @@ function findIsDestructive(argv: string[]): boolean {
 export function redirectTargets(command: string): string[] {
   const out = new Set<string>();
   for (const cmd of parseCommands(command)) {
-    const re = />{1,2}\s*"?([^\s"';|&]+)"?/g;
+    // `\|?` after the arrows covers bash's `>|` clobber override, which writes
+    // exactly like `>`; without it the target was never seen by the allowlist.
+    const re = />{1,2}\|?\s*"?([^\s"';|&]+)"?/g;
     let m: RegExpExecArray | null;
     while ((m = re.exec(cmd.raw))) out.add(m[1]);
   }
@@ -228,13 +230,17 @@ function planBannedReason(command: string): string | null {
     }
   }
   // Output redirection and tee write files, so they are refused in plan mode
-  // regardless of where they point.
+  // unless every target is a scratch sink. fd duplications (`2>&1`, `>&2`) write
+  // nowhere: strip them before checking for a redirect operator so they are not
+  // mistaken for a file write (or for a dangling one).
+  const targets = redirectTargets(command);
+  if (targets.some((t) => t !== "/dev/null" && t !== "NUL" && !t.startsWith("/tmp/") && !t.startsWith("/var/tmp/"))) {
+    return "output redirection writes a file";
+  }
   for (const cmd of parseCommands(command)) {
-    if (/(^|[^0-9<>])>{1,2}|\d>&/.test(cmd.raw)) {
-      const t = cmd.raw.match(/>{1,2}\s*"?([^\s"';|&]+)"?/)?.[1] ?? "";
-      if (t !== "/dev/null" && t !== "NUL" && !t.startsWith("/tmp/") && !t.startsWith("/var/tmp/")) {
-        return "output redirection writes a file";
-      }
+    const stripped = cmd.raw.replace(/\d*>&(?:\d+|-)/g, "");
+    if (targets.length === 0 && /(^|[^0-9<>])>{1,2}\|?|\d>>?\|?/.test(stripped)) {
+      return "output redirection writes a file";
     }
     if ((cmd.argv[0] ?? "").toLowerCase() === "tee") return "tee writes to a file";
   }
@@ -291,7 +297,7 @@ registerTool({
     const judge = (
       domain: PermissionDomain,
       extra: { reason?: string | null; path?: string; interactive?: boolean },
-    ) => auditDecision({ ...decide({ domain, perms: permissions, ...extra }), tool: "bash" });
+    ) => auditDecision({ ...decide({ domain, perms: permissions, tool: "bash", subject: command, ...extra }), tool: "bash" });
 
     // Did the human just say yes to THIS exact call? The loop records a
     // one-shot consent marker on ctx after confirmTool approves and clears it
@@ -304,7 +310,7 @@ registerTool({
     if (ctx.planPhase) {
       const d = judge("plan.exec", { reason: planBannedReason(command) });
       if (d.action === "deny")
-        return `BLOCKED IN PLAN MODE (read-only): ${d.reason}. Use read-only commands (ls, grep, cat, git status/diff/log, running tests) to investigate, and describe any changes you would make in your PLAN instead.`;
+        return `BLOCKED IN PLAN MODE (read-only): ${d.reason}. Use read-only commands (ls, grep, cat, git status/diff/log) to investigate, and describe any changes you would make in your PLAN instead.`;
     }
 
     // ── secret-file reads ──────────────────────────────────────────────────────
@@ -381,7 +387,8 @@ registerTool({
     }
     // ──────────────────────────────────────────────────────────────────────────────
 
-    const timeout = Math.max(0, Number(args.timeout ?? 120000));
+    const parsedTimeout = Number(args.timeout ?? 120000);
+    const timeout = Number.isFinite(parsedTimeout) && parsedTimeout > 0 ? parsedTimeout : 120000;
 
     // Sandbox temp: point TMP/TEMP/TMPDIR at <workspace>/.vibecoder/tmp so a
     // tool that writes "nowhere in particular" writes somewhere inspectable

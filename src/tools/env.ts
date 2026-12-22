@@ -3,8 +3,6 @@ import { join as pathJoin, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readFile, writeFile, rename } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
-import { spawnCollect } from "./spawn";
-import { registerTool as _registerTool } from "./registry";
 
 /** Plan mode is a read-only investigation phase. env_set writes to disk, so it
  *  has to be refused there — it previously had no planPhase check at all and
@@ -139,17 +137,6 @@ function mask(v: string): string {
   if (!v) return "(not set)";
   if (v.length <= 4) return "****";
   return v.slice(0, 2) + "****" + (v.length > 6 ? v.slice(-2) : "");
-}
-
-async function whichBin(name: string): Promise<boolean> {
-  try {
-    // Through the spawn seam (./spawn), not node:child_process directly: it
-    // keeps this tool mockable in tests without stubbing ./proc for everyone.
-    const res = await spawnCollect({ cmd: ["which", name], timeoutMs: 10_000 });
-    return res.exitCode === 0 && res.stdout.trim().length > 0;
-  } catch {
-    return false;
-  }
 }
 
 registerTool({

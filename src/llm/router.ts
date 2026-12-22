@@ -45,6 +45,10 @@ export interface RouteResult {
   maxInputTokensPerMinute?: number;
   /** True when the route resolved to the local offline fallback model. */
   offline?: boolean;
+  /** Which routing side produced this route. Needed because chat and heavy can
+   *  be pinned to the same model (--model / single-provider setups), where
+   *  comparing provider+model alone would label every chat turn as heavy. */
+  kind?: "chat" | "heavy";
 }
 
 const CLASSIFIER_SYSTEM =
@@ -64,6 +68,9 @@ const RE_HEAVY_BUG = /\b(error|bug|exception|traceback|crash(es|ed|ing)?|fail|fa
 const RE_HEAVY_ANALYSIS = /\b(analy[sz]e|analy[sz]is|architect|architecture|algorithm|algorithms|complexity|concurrency|deadlock|race condition|big.?o)\b/i;
 const RE_HEAVY_LANG_TASK = /\b(python|javascript|typescript|node(js)?|react|vue|svelte|rust|golang|go|c\+\+|java|php|ruby|docker|kubernetes|terraform|graphql|sql)\b.{0,80}\b(code|script|function|app|api|program|file|repo|fix|write|build|debug|implement|migrate|deploy|how do i|create|install|run)\b/i;
 const RE_HEAVY_RUN = /^\s*[a-z0-9_-]+\s+(\-\S+\s+)*.*(--help|--version|-h\b)/i;
+// Explicit tool requests must take the heavy route: chat turns are sent without
+// tool schemas, so a model asked to "use todo_write" can only print the call as text.
+const RE_HEAVY_TOOL = /\b(use|call|invoke|run)\s+(the\s+)?([a-z][a-z0-9]*_[a-z0-9_]+|[a-z0-9_]*\s*tools?)\b/i;
 
 const RE_CHAT_GREETING = /^\s*(hi+|hey+|hello|yo|sup|wassup|howdy|hiya|good\s+(morning|afternoon|evening)|good day|hello there|hey there|hi there|howdy there)[!.,…]*\s*$/;
 const RE_CHAT_SOCIAL = /\b(how are you|how'?s it going|what'?s up|are you there|you still there|how'?s your day)\b/;
@@ -81,6 +88,7 @@ const HEAVY_RULES: RegExp[] = [
   RE_HEAVY_ANALYSIS,
   RE_HEAVY_LANG_TASK,
   RE_HEAVY_RUN,
+  RE_HEAVY_TOOL,
 ];
 
 const CHAT_RULES: RegExp[] = [RE_CHAT_GREETING, RE_CHAT_SOCIAL, RE_CHAT_ACK, RE_CHAT_META, RE_CHAT_FACTUAL];
@@ -126,6 +134,24 @@ function truncate(s: string): string {
   return one.length > 40 ? one.slice(0, 40) + "…" : one;
 }
 
+/** Models to pin for both routes when `--provider <name>` is passed without
+ *  `--model`. A side keeps its configured model when it already lives on the
+ *  chosen provider: `--provider groq` on a groq-routed config must not collapse
+ *  the heavy route (gpt-oss-120b) onto the chat model (qwen3.8-27b). */
+export function modelsForProvider(
+  config: RootConfig,
+  provider: string,
+  fallback: string,
+): { chat: string; heavy: string } {
+  const routing = config.routing;
+  const pick = (sideProvider?: string, sideModel?: string) =>
+    sideProvider === provider && sideModel ? sideModel : fallback;
+  return {
+    chat: pick(routing?.chatProvider, routing?.chatModel),
+    heavy: pick(routing?.heavyProvider, routing?.heavyModel),
+  };
+}
+
 /** Stable short name for a rule, so reasons can be read without the source. */
 const RULE_NAMES: Record<string, string> = {
   [RE_HEAVY_FENCE.source]: "code fence",
@@ -137,6 +163,7 @@ const RULE_NAMES: Record<string, string> = {
   [RE_HEAVY_ANALYSIS.source]: "analysis words",
   [RE_HEAVY_LANG_TASK.source]: "language + task",
   [RE_HEAVY_RUN.source]: "cli invocation",
+  [RE_HEAVY_TOOL.source]: "explicit tool request",
   [RE_CHAT_GREETING.source]: "greeting",
   [RE_CHAT_SOCIAL.source]: "social",
   [RE_CHAT_ACK.source]: "acknowledgement",
@@ -215,8 +242,10 @@ export class ModelRouter {
 
   private buildSide(name: string, model: string): { provider: LLMProvider; providerName: string; model: string } {
     const r = createProvider(this.config, name);
-    const validModels = this.config.providers[name]?.models ?? [r.model];
-    const chosen = validModels.includes(model) ? model : r.model;
+    // Honor an explicitly requested model. The old `models.includes` guard
+    // silently swapped in the provider default, which made `--model` and
+    // `/model` no-ops for local Ollama models missing from the static list.
+    const chosen = typeof model === "string" && model.trim() ? model.trim() : r.model;
     return { provider: r.provider, providerName: r.name, model: chosen };
   }
 
@@ -261,22 +290,41 @@ export class ModelRouter {
    *  other cloud routing side when there is one, the offline/local model only
    *  as a last resort. Used by the agent loop's onProviderFailover: a daily
    *  token quota or a dead endpoint must not end a heavy task that another
-   *  configured model could finish. `from` is the side that failed
-   *  (providerName + model), so it is never handed back; null when no distinct
-   *  side exists to switch to. */
-  fallbackSide(from?: { providerName?: string; model?: string }): {
+   *  configured model could finish. `from` is the side (or every side already
+   *  tried this turn: providerName + model), so none of them is handed back;
+   *  taking a list is what lets a turn hop heavy → chat → offline instead of
+   *  bouncing between the two sides that already failed. Null when no untried
+   *  side exists. */
+  fallbackSide(from?: { providerName?: string; model?: string } | Array<{ providerName?: string; model?: string }>): {
     provider: LLMProvider;
     providerName: string;
     model: string;
+    /** Token limits of the candidate side, so the loop trims/paces against the
+     *  model it actually switched to (heavy and chat carry different caps). */
+    maxInputTokens?: number;
+    maxInputTokensPerMinute?: number;
   } | null {
+    const excluded = Array.isArray(from) ? from : from ? [from] : [];
     const same = (side: { providerName: string; model: string }) =>
-      !!from && side.providerName === from.providerName && side.model === from.model;
+      excluded.some((f) => side.providerName === f.providerName && side.model === f.model);
     // Cloud first: the offline model is a plan-B that often cannot actually
     // do heavy coding work, so it must not be preferred over a cloud peer.
-    const candidates = [this.heavy, this.chat, this.offline];
+    const candidates: Array<{
+      provider: LLMProvider;
+      providerName: string;
+      model: string;
+      maxInputTokens?: number;
+      maxInputTokensPerMinute?: number;
+    }> = [
+      { ...this.heavy, maxInputTokens: this.heavyMaxInputTokens, maxInputTokensPerMinute: this.heavyMaxInputTokensPerMinute },
+      { ...this.chat, maxInputTokens: this.chatMaxInputTokens, maxInputTokensPerMinute: this.chatMaxInputTokensPerMinute },
+      // Local model: no per-minute pacing, and keep the heavy budget instead of
+      // the 4000-token offline-chat cap so a heavy task's history survives.
+      ...(this.offline ? [{ ...this.offline, maxInputTokens: this.heavyMaxInputTokens, maxInputTokensPerMinute: undefined }] : []),
+    ];
     for (const side of candidates) {
-      if (!side || same(side)) continue;
-      return { ...side };
+      if (same(side)) continue;
+      return side;
     }
     return null;
   }
@@ -287,6 +335,7 @@ export class ModelRouter {
   }
 
   isHeavy(route: RouteResult): boolean {
+    if (route.kind) return route.kind === "heavy";
     return route.providerName === this.heavy.providerName && route.model === this.heavy.model;
   }
 
@@ -336,6 +385,7 @@ export class ModelRouter {
       model: side.model,
       maxInputTokens: heavy ? this.heavyMaxInputTokens : this.chatMaxInputTokens,
       maxInputTokensPerMinute: heavy ? this.heavyMaxInputTokensPerMinute : this.chatMaxInputTokensPerMinute,
+      kind,
     };
   }
 

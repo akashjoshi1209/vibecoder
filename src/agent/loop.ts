@@ -1,5 +1,6 @@
 import { ContextTooLargeError, RateLimitError, type ChatOptions, type Message, type StreamResult, type ToolCall } from "../llm/types";
 import { listTools, executeTool, needsApproval, type ToolContext } from "../tools/registry";
+import { loadConfig } from "../llm/client";
 import {
   approvalSig,
   isApprovalRequired,
@@ -19,6 +20,7 @@ import { numberSetting } from "../runtime";
 import { RatePacer, paceWait } from "../llm/pace";
 import { parseContextGap } from "../llm/retry";
 import type { RunTrace } from "../trace";
+import { runHooks, type HookContext } from "../hooks";
 
 // Parallel calls are limited to tools whose contract is read-only. Unknown,
 // extension, MCP, and mutating tools run serially to avoid races on shared state.
@@ -28,6 +30,16 @@ const PARALLEL_SAFE_TOOLS = new Set([
   "fetch_url", "web_search", "network_check", "network_ping", "tailscale_status",
   "env_get", "env_list", "termux_battery", "self_about",
 ]);
+
+/** Positive step budget → integer ≥ 1; anything else → fallback. */
+function clampSteps(value: unknown, fallback: number): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.floor(value) : fallback;
+}
+
+/** Positive ms → active time limit; 0, undefined or invalid → no limit. */
+function turnTimeLimit(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : undefined;
+}
 
 export interface AgentCallbacks {
   onModelText?: (text: string) => void;
@@ -41,6 +53,10 @@ export interface AgentCallbacks {
    *  user did explicitly ask to be consulted for destructive commands. */
   confirmTool?: (name: string, args: Record<string, unknown>, reason?: string) => Promise<boolean>;
   maxSteps?: number;
+  /** Maximum time in milliseconds a single turn may run before being terminated.
+   *  When set and exceeded, the turn will end with finishReason "timeout".
+   *  Does not count time spent in approval prompts. */
+  maxTurnTimeMs?: number;
   /** If trimmed, a short note is passed through this callback. */
   onTrimmed?: (trimmed: number, truncatedChars: number) => void;
   /** Fired after a summarizing compaction folds older messages into a digest,
@@ -57,6 +73,9 @@ export interface AgentResult {
   toolCalls: number;
   steps: number;
   aborted: boolean;
+  /** How the turn ended: "stop" (natural), "max_steps", "timeout", "cost_cap",
+   *  "cost_cap_unavailable", "aborted", or "error". */
+  finishReason?: string;
   /** Tokens spent across every step of this turn. A 40-step turn makes 41
    *  provider calls and costs accordingly, so this is the only figure worth
    *  showing; per-step costs are not what anyone budgets against. Undefined
@@ -89,12 +108,14 @@ export interface AgentResult {
 async function invokeWithApproval(
   call: ParsedToolCall,
   toolCtx: ToolContext,
-  callbacks: AgentCallbacks,
+  confirmTool: AgentCallbacks["confirmTool"],
   trace?: RunTrace,
+  interrupt?: <T>(p: Promise<T>) => Promise<T>,
 ): Promise<string> {
   const name = call.name as string;
+  const run = interrupt ?? (<T>(p: Promise<T>) => p);
   try {
-    return await executeTool(name, call.args, toolCtx);
+    return await run(executeTool(name, call.args, toolCtx));
   } catch (err) {
     if (!isApprovalRequired(err)) {
       const msg = err && typeof err === "object" && "message" in err
@@ -102,8 +123,8 @@ async function invokeWithApproval(
         : String(err);
       return `ERROR: ${msg}`;
     }
-    if (!callbacks.confirmTool) return noPrompterMessage(name, err.reason);
-    const ok = await callbacks.confirmTool(name, call.args, err.reason);
+    if (!confirmTool) return noPrompterMessage(name, err.reason);
+    const ok = await confirmTool(name, call.args, err.reason);
     trace?.write({ kind: "approve", tool: name, approved: ok, source: "permission", reason: err.reason });
     if (!ok) return rejectedMessage(name, err.reason);
     // Approved: hand the consent to the tool for exactly this re-run. The
@@ -115,7 +136,7 @@ async function invokeWithApproval(
     // second time (e.g. two destructive parts): do not loop.
     toolCtx.approval = { tool: name, sig: approvalSig(name, call.args), at: Date.now() };
     try {
-      return await executeTool(name, call.args, toolCtx);
+      return await run(executeTool(name, call.args, toolCtx));
     } catch (retryErr) {
       if (isApprovalRequired(retryErr)) return noPrompterMessage(name, retryErr.reason);
       const msg = retryErr && typeof retryErr === "object" && "message" in retryErr
@@ -143,6 +164,10 @@ export async function runAgent(
     /** Optional per-minute input-token cap (e.g. GROQ free-tier ITPM). When set,
      *  requests are paced (free sleep) so the rolling-minute estimate stays under it. */
     maxInputTokensPerMinute?: number;
+    /** Omit tool schemas from requests (chat-route turns). Tool definitions are
+     *  several thousand tokens; on the chat side they ate most of a free-tier
+     *  per-minute input budget and caused 429 waits on every follow-up turn. */
+    noTools?: boolean;
     /** Hard spend ceiling for this turn in USD.
      *
      * `maxCostUsd` in config.json was validated and documented but never read by
@@ -161,21 +186,83 @@ export async function runAgent(
     compactionSummary?: string;
     /** Structured run trace (JSONL); written best-effort, never throws. */
     trace?: RunTrace;
-    /** Mid-turn provider failover. Called at most once per turn, when the
-     *  active provider hits a long rate-limit window (daily/hourly quota) or
-     *  exhausts its consecutive-failure budget. Return the replacement
-     *  provider + model (and cost rates, since pricing is per-provider) or
-     *  null to keep reporting failures on the primary. The loop has no
-     *  provider knowledge of its own, so the wiring lives with the caller. */
+    /** Mid-turn provider failover. Called when the active provider hits a long
+     *  rate-limit window (daily/hourly quota) or exhausts its consecutive-
+     *  failure budget. Return the replacement provider + model (and cost rates,
+     *  since pricing is per-provider) or null when no untried side remains.
+     *  Called again if the side it returned also fails, so the caller must
+     *  exclude every side already tried — that is how a turn walks heavy → chat
+     *  → offline when one quota-limited model after another cannot serve it
+     *  (bounded: at most 3 switches per turn). The loop has no provider
+     *  knowledge of its own, so the wiring lives with the caller. */
     onProviderFailover?: (reason: string, lastError: string) => Promise<{
       provider: (opts: ChatOptions, onChunk: (c: any) => void) => Promise<StreamResult>;
       model: string;
       costRates?: { input: number; output: number; reasoning?: number };
+      /** The new side's token limits; the loop trims and paces against these
+       *  from the switch onward instead of the failed side's. */
+      maxInputTokens?: number;
+      maxInputTokensPerMinute?: number;
     } | null>;
   },
   callbacks: AgentCallbacks = {},
 ): Promise<AgentResult> {
-  const maxSteps = callbacks.maxSteps ?? 40;
+  const config = await loadConfig();
+  const globalMaxSteps = clampSteps(config.maxSteps, 40);
+  const globalMaxTurnTimeMs = turnTimeLimit(config.maxTurnTimeMs);
+  // Precedence: per-task override → config.json → default. An invalid override
+  // falls back to the configured value instead of disabling the budget.
+  const maxSteps =
+    callbacks.maxSteps === undefined ? globalMaxSteps : clampSteps(callbacks.maxSteps, globalMaxSteps);
+  const maxTurnTimeMs =
+    callbacks.maxTurnTimeMs === undefined
+      ? globalMaxTurnTimeMs
+      : callbacks.maxTurnTimeMs === 0
+        ? undefined // explicit 0 = no time limit, even when config sets one
+        : turnTimeLimit(callbacks.maxTurnTimeMs) ?? globalMaxTurnTimeMs;
+
+  // The turn's own abort controller: it fires when the caller's signal aborts
+  // or when the time budget runs out. Every in-flight provider request and
+  // tool call receives this signal, so a timeout interrupts running work
+  // instead of waiting for the next step boundary.
+  const turnAbort = new AbortController();
+  const onCallerAbort = () => turnAbort.abort();
+  if (options.signal?.aborted) turnAbort.abort();
+  else options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const toolCtx: ToolContext = { ...options.toolCtx, signal: turnAbort.signal };
+
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timerArmedAt = 0;
+  let remainingMs = maxTurnTimeMs ?? 0;
+  const armTimer = (): void => {
+    if (maxTurnTimeMs === undefined || timedOut || timer !== undefined) return;
+    timerArmedAt = Date.now();
+    timer = setTimeout(() => {
+      timedOut = true;
+      timer = undefined;
+      turnAbort.abort();
+    }, Math.max(0, remainingMs));
+  };
+  // Waiting on a human is not agent time: pause the budget clock while an
+  // approval prompt is open, so a slow answer cannot trip the timeout.
+  const pauseTimer = (): void => {
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timer = undefined;
+    remainingMs -= Date.now() - timerArmedAt;
+  };
+  const confirmTool: AgentCallbacks["confirmTool"] = callbacks.confirmTool
+    ? async (name, args, reason) => {
+        pauseTimer();
+        try {
+          return await callbacks.confirmTool!(name, args, reason);
+        } finally {
+          armTimer();
+        }
+      }
+    : undefined;
+  armTimer();
   // `history` is the full conversation and is never trimmed; `messages` is the
   // working set actually sent to the provider, rebuilt from history at each
   // attempt as [system, firstUser, digest?, ...unfolded tail]. Keeping the two
@@ -183,6 +270,11 @@ export async function runAgent(
   // mutate the only copy, so dropped messages could never be summarized after
   // the fact.
   const history: Message[] = [{ role: "system", content: options.systemPrompt }, ...options.initialMessages];
+  const hookContext: HookContext = {
+    cwd: options.toolCtx.cwd,
+    messages: history,
+    toolCtx: toolCtx as unknown as Record<string, unknown>,
+  };
   let messages: Message[] = history;
   // A digest carried in from a previous turn starts covering nothing in this
   // array (foldedCount = 1: system only); its content speaks for history that
@@ -194,28 +286,53 @@ export async function runAgent(
   // it would compact every step, above ~0.97 it would never relieve pressure.
   const rawWatermark = numberSetting("compactionWatermark", DEFAULT_WATERMARK, 0.3);
   const watermark = rawWatermark > 0.97 ? DEFAULT_WATERMARK : rawWatermark;
-  const toolDefs = listTools();
+  const toolDefs = options.noTools ? [] : listTools();
   let toolCalls = 0;
 
   // Pre-compute fixed overhead once (tokens consumed outside the messages array).
-  const systemTokens = options.maxInputTokens ? estimateTokens(options.systemPrompt) : 0;
-  const toolsJson = options.maxInputTokens && toolDefs.length ? JSON.stringify(toolDefs) : "";
-  const toolsTokens = options.maxInputTokens ? estimateTokens(toolsJson) : 0;
+  const systemTokens = estimateTokens(options.systemPrompt);
+  const toolsJson = toolDefs.length ? JSON.stringify(toolDefs) : "";
+  const toolsTokens = estimateTokens(toolsJson);
+
+  // Limits of whichever side is active. A mid-turn failover swaps in the new
+  // side's limits: trimming against the failed side's budget (or pacing a local
+  // model to a cloud per-minute cap) is how a heavy task sent a request the
+  // chat side could never accept.
+  let activeMaxInputTokens = options.maxInputTokens;
+  let activeMaxInputTokensPerMinute = options.maxInputTokensPerMinute;
+  // The tighter of the two caps: providers like Groq enforce ITPM as a hard
+  // per-request ceiling, so a per-request budget above it is unusable.
+  const inputCap = (): number | undefined => {
+    const caps = [activeMaxInputTokens, activeMaxInputTokensPerMinute].filter(
+      (n): n is number => typeof n === "number" && n > 0,
+    );
+    return caps.length ? Math.min(...caps) : undefined;
+  };
 
   // Calibration data (GROQ real usage vs estimate) showed estimates run ~1.26x
   // low on tool_args-heavy traffic. Trim to maxInputTokens/SAFETY_FACTOR so the
   // real request stays well under the provider's hard cap even if users raise it.
   const SAFETY_FACTOR = 1.3;
   let retryBudgetDelta = 0;
-  const effectiveBudget = () =>
-    options.maxInputTokens ? Math.floor(options.maxInputTokens / SAFETY_FACTOR) : 0;
+  const effectiveBudget = () => {
+    const cap = inputCap();
+    return cap ? Math.floor(cap / SAFETY_FACTOR) : 0;
+  };
   const effectiveReserved = () =>
     Math.floor((systemTokens + toolsTokens) / SAFETY_FACTOR) + retryBudgetDelta;
+  // The system prompt and tool schemas are never trimmed: when they alone fill
+  // the cap, every retry resends an identical request and gets an identical
+  // 413 — the turn must move to another side instead of burning attempts.
+  const fixedRequestTooLarge = () => {
+    const cap = inputCap();
+    return cap !== undefined && systemTokens + toolsTokens > Math.floor(cap / SAFETY_FACTOR);
+  };
+  // `messages` already starts with the system message, so adding systemTokens
+  // here counted the prompt twice and inflated every estimate by ~2k tokens.
   const estimateRequestTokens = () =>
-    (options.maxInputTokens ? systemTokens + toolsTokens : 0) + estimateMessagesTokens(messages);
-  const pacer = options.maxInputTokensPerMinute
-    ? new RatePacer(options.maxInputTokensPerMinute)
-    : null;
+    (inputCap() ? toolsTokens : 0) + estimateMessagesTokens(messages);
+  let pacerCap = activeMaxInputTokensPerMinute;
+  let pacer = pacerCap ? new RatePacer(pacerCap) : null;
 
   // Step-level resilience: track consecutive LLM failures and a running summary
   // so that even when the step budget is exhausted we can report progress.
@@ -228,7 +345,11 @@ export async function runAgent(
   // token quota and a dead network.
   let lastStepError = "";
   let lastRateLimitLong = false;
-  let failoverTried = false;
+  // Set when a 413 proves the untrimmable part of the request (system prompt +
+  // tool schemas) alone exceeds the active side's cap.
+  let lastContextImpossible = false;
+  const MAX_FAILOVER_SWITCHES = 3;
+  let failoverTried = 0;
   let failoverTo: string | undefined;
   // Active provider/model for the turn; swapped by the failover path below.
   let activeProvider = options.provider;
@@ -277,7 +398,7 @@ export async function runAgent(
    * improvement over dropping, never a prerequisite for working.
    */
   const compactNow = async (force: boolean): Promise<boolean> => {
-    if (!options.maxInputTokens) return false;
+    if (!inputCap()) return false;
     const plan = planFold(history, compaction, {
       budgetTokens: effectiveBudget(),
       watermark,
@@ -297,16 +418,19 @@ export async function runAgent(
       if (inputEstimate + outputEstimate > remaining) return false;
     }
     // The summarizer call is a real request on the same per-minute budget.
-    await paceWait(pacer, plan.tokens, options.signal);
+    await paceWait(pacer, plan.tokens, turnAbort.signal);
     const summary = await summarizeHistory(activeProvider, {
       model: activeModel,
       source,
       existing: compaction?.summary,
       budgetTokens: effectiveBudget(),
-      signal: options.signal,
+      signal: turnAbort.signal,
     });
-    if (pacer) pacer.record(plan.tokens);
     if (!summary) return false;
+    // Only tokens the provider actually accepted count against the minute
+    // budget; recording a failed summarizer call (itself often a 413 on an
+    // oversized prompt) made the next request sleep up to a minute for nothing.
+    if (pacer) pacer.record(typeof summary.usage?.promptTokens === "number" ? summary.usage.promptTokens : plan.tokens);
     // The summarizer is billed like any other call; count it into the turn.
     if (summary.usage) {
       sawUsage = true;
@@ -330,10 +454,44 @@ export async function runAgent(
     return true;
   };
 
+  /** Await `p`, but reject as soon as the turn's signal aborts — even if the
+   *  provider ignores the signal and never settles. */
+  const abortable = <T>(p: Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const sig = turnAbort.signal;
+      if (sig.aborted) {
+        p.catch(() => {});
+        reject(sig.reason ?? new Error("aborted"));
+        return;
+      }
+      const onAbort = () => reject(sig.reason ?? new Error("aborted"));
+      sig.addEventListener("abort", onAbort, { once: true });
+      p.then(
+        (v) => {
+          sig.removeEventListener("abort", onAbort);
+          resolve(v);
+        },
+        (e) => {
+          sig.removeEventListener("abort", onAbort);
+          reject(e);
+        },
+      );
+    });
+
+  const timeoutResult = (step: number): AgentResult => {
+    const msg = `(stopped: the turn exceeded its ${maxTurnTimeMs}ms time budget after ${step} step(s). Raise maxTurnTimeMs in config.json to allow longer turns.)`;
+    callbacks.onModelText?.(`\n${msg}\n`);
+    callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "timeout" });
+    return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), finishReason: "timeout" });
+  };
+
   /** Every exit path carries the digest out so the caller can persist it.
    *  Also the single place a turn can end, so the trace's turn.end record is
    *  emitted here — one record per runAgent call, whatever the exit path. */
   const withState = (r: AgentResult): AgentResult => {
+    clearTimeout(timer);
+    timer = undefined;
+    options.signal?.removeEventListener("abort", onCallerAbort);
     options.trace?.write({
       kind: "turn.end",
       steps: r.steps,
@@ -344,17 +502,30 @@ export async function runAgent(
     });
     const withCost = { ...r, estimatedCostUsd: sawUsage && costKnown ? spentUsd() : null };
     const out = compaction ? { ...withCost, compactionSummary: compaction.summary } : withCost;
+    void runHooks({
+      kind: "onFinish",
+      context: hookContext,
+      finishReason: r.finishReason ?? "stop",
+      finalText: r.finalText,
+      toolCallCount: r.toolCalls,
+    });
     return failoverTo ? { ...out, failoverTo } : out;
   };
 
   options.trace?.write({ kind: "turn.start", model: options.model, cwd: options.toolCtx.cwd });
 
   for (let step = 0; step < maxSteps; step++) {
+    if (options.signal?.aborted) {
+      callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "aborted" });
+      return withState({ finalText: "\n[interrupted]", toolCalls, steps: step, aborted: true, usage: usageOrUndefined(), finishReason: "aborted" });
+    }
+    // Time budget wins when it fires on the same step as another budget.
+    if (timedOut) return timeoutResult(step);
     if (costCap !== undefined && (!rates || !costKnown)) {
       const msg = `Cannot continue this turn: pricing or token usage for ${activeModel} is unknown, so maxCostUsd cannot be enforced safely.`;
       callbacks.onModelText?.(`\n${msg}\n`);
       callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "cost_cap_unavailable" });
-      return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true });
+      return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true, finishReason: "cost_cap_unavailable" });
     }
     // Cost cap, evaluated before the next provider call is billed. Checked at the
     // top of the step rather than the bottom so a turn that overshoots stops
@@ -374,11 +545,8 @@ export async function runAgent(
         aborted: false,
         usage: usageOrUndefined(),
         costCapHit: { limitUsd: costCap, spentUsd: spent },
+        finishReason: "cost_cap",
       });
-    }
-    if (options.signal?.aborted) {
-      callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "aborted" });
-      return withState({ finalText: "\n[interrupted]", toolCalls, steps: step, aborted: true, usage: usageOrUndefined() });
     }
     callbacks.onStepUpdate?.(step + 1, toolCalls, maxSteps);
 
@@ -404,11 +572,11 @@ export async function runAgent(
         // fold from this or a previous attempt (or a carried-in digest) takes
         // effect. With no compaction state the rebuild is a no-op by content.
         messages = buildWorkingSet(history, compaction);
-        if (options.maxInputTokens && !watermarkTried) {
+        if (inputCap() && !watermarkTried) {
           watermarkTried = true;
           if (await compactNow(false)) messages = buildWorkingSet(history, compaction);
         }
-        if (options.maxInputTokens) {
+        if (inputCap()) {
           const trim = trimMessages(messages, {
             budgetTokens: effectiveBudget(),
             reservedTokens: effectiveReserved(),
@@ -424,7 +592,7 @@ export async function runAgent(
           model: activeModel,
           messages,
           tools: toolDefs,
-          signal: options.signal,
+          signal: turnAbort.signal,
           ...options.chatOptions,
         };
 
@@ -432,7 +600,7 @@ export async function runAgent(
           const msg = `Cannot continue this turn: pricing or token usage for ${activeModel} is unknown, so maxCostUsd cannot be enforced safely.`;
           callbacks.onModelText?.(`\n${msg}\n`);
           callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "cost_cap_unavailable" });
-          return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true });
+          return withState({ finalText: msg, toolCalls, steps: step, aborted: false, usage: usageOrUndefined(), costCapUnavailable: true, finishReason: "cost_cap_unavailable" });
         }
 
         if (costCap !== undefined && rates && costKnown) {
@@ -454,6 +622,7 @@ export async function runAgent(
               aborted: false,
               usage: usageOrUndefined(),
               costCapHit: { limitUsd: costCap, spentUsd: spent },
+              finishReason: "cost_cap",
             });
           }
           const requestedOutputTokens = chatOpts.max_tokens ?? 4096;
@@ -462,13 +631,17 @@ export async function runAgent(
 
         // Pace to the provider's per-minute budget before sending.
         try {
-          await paceWait(pacer, estimateRequestTokens(), options.signal);
+          await paceWait(pacer, estimateRequestTokens(), turnAbort.signal);
 
-          result = await activeProvider(chatOpts, (chunk) => {
-            if (chunk.reasoning) callbacks.onReasoning?.(chunk.reasoning);
-            if (chunk.content) callbacks.onModelText?.(chunk.content);
-          });
-          if (pacer) pacer.record(estimateRequestTokens());
+          result = await abortable(
+            activeProvider(chatOpts, (chunk) => {
+              if (chunk.reasoning) callbacks.onReasoning?.(chunk.reasoning);
+              if (chunk.content) callbacks.onModelText?.(chunk.content);
+            }),
+          );
+          // Record what the provider actually billed when it reports it; the
+          // estimate runs ~30% high and pacing against it slept a turn early.
+          if (pacer) pacer.record(typeof result.usage?.promptTokens === "number" ? result.usage.promptTokens : estimateRequestTokens());
           stepOk = true;
           // Fold this step's billing into the turn total. Providers that omit
           // usage leave the counters alone and sawUsage stays false, so the
@@ -498,6 +671,7 @@ export async function runAgent(
               aborted: false,
               usage: usageOrUndefined(),
               costCapUnavailable: true,
+              finishReason: "cost_cap_unavailable",
             });
           }
           options.trace?.write({
@@ -516,6 +690,10 @@ export async function runAgent(
           lastStepError = err?.message ?? String(err);
           if (err instanceof RateLimitError && err.longWindow) lastRateLimitLong = true;
           if (err instanceof ContextTooLargeError) {
+            if (fixedRequestTooLarge()) {
+              lastContextImpossible = true;
+              break attemptLoop;
+            }
             // Hard overflow. The provider often says exactly how much to shed
             // ("Limit 8000, Requested 9555"): shrink the request by the gap +
             // headroom instead of a blind 512 that never catches up when a big
@@ -540,9 +718,10 @@ export async function runAgent(
               continue;
             }
           }
+          if (timedOut) return timeoutResult(step);
           if (options.signal?.aborted || err?.name === "AbortError") {
             callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "aborted" });
-            return withState({ finalText: "\n[interrupted]", toolCalls, steps: step, aborted: true, usage: usageOrUndefined() });
+            return withState({ finalText: "\n[interrupted]", toolCalls, steps: step, aborted: true, usage: usageOrUndefined(), finishReason: "aborted" });
           }
           // A long quota window cannot be out-slept by in-process retries:
           // abandon every remaining attempt so the failover decision below
@@ -558,6 +737,7 @@ export async function runAgent(
     }
 
     if (!stepOk || !result) {
+      if (timedOut) return timeoutResult(step);
       // All step-level retries exhausted for this step.
       consecutiveFailures++;
       // Show the error to the user so failures are never silent — including
@@ -566,27 +746,64 @@ export async function runAgent(
       callbacks.onModelText?.(`\n${failMsg}\n`);
       // Mid-turn failover: a long quota window (daily/hourly token cap) or
       // repeated consecutive failures will not heal by retrying the same
-      // endpoint. At most one switch per turn, and only when the caller
-      // supplied a fallback provider.
+      // endpoint. Each switch burns one of the caller's untried sides; when the
+      // side switched TO also fails (e.g. heavy 429 → chat 413), the callback is
+      // asked again for the next candidate instead of the turn dying with an
+      // offline model sitting unused.
       if (
-        !failoverTried &&
+        failoverTried < MAX_FAILOVER_SWITCHES &&
         options.onProviderFailover &&
-        (lastRateLimitLong || consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)
+        (lastRateLimitLong || lastContextImpossible || consecutiveFailures >= MAX_CONSECUTIVE_FAILURES)
       ) {
-        failoverTried = true;
-        const why = lastRateLimitLong ? "rate limit" : "repeated LLM failures";
+        failoverTried++;
+        const why = lastRateLimitLong ? "rate limit" : lastContextImpossible ? "context too large" : "repeated LLM failures";
         const fb = await options.onProviderFailover(why, lastStepError);
         if (fb) {
           activeProvider = fb.provider;
           activeModel = fb.model;
           rates = fb.costRates;
+          activeMaxInputTokens = fb.maxInputTokens;
+          activeMaxInputTokensPerMinute = fb.maxInputTokensPerMinute;
+          if (activeMaxInputTokensPerMinute !== pacerCap) {
+            pacerCap = activeMaxInputTokensPerMinute;
+            pacer = pacerCap ? new RatePacer(pacerCap) : null;
+          }
           failoverTo = fb.model;
           consecutiveFailures = 0;
           lastRateLimitLong = false;
+          lastContextImpossible = false;
           const note = `[switched to ${fb.model} after ${why}${lastStepError ? ` — ${lastStepError}` : ""}]`;
           callbacks.onModelText?.(`\n${note}\n`);
           options.trace?.write({ kind: "note", text: note });
           continue;
+        }
+        // No untried side left. A long quota window is minutes-to-hours away,
+        // so retrying the same exhausted endpoint twice more is pure noise.
+        if (lastContextImpossible) {
+          const finalMsg = `(stopped: the prompt and tool schemas alone exceed ${activeModel}'s input limit and no other model is left to try; last error: ${lastStepError || "unknown"}.)`;
+          callbacks.onModelText?.(`${finalMsg}\n`);
+          callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "error" });
+          return withState({
+            finalText: finalMsg,
+            toolCalls,
+            steps: step,
+            aborted: false,
+            usage: usageOrUndefined(),
+            finishReason: "error",
+          });
+        }
+        if (lastRateLimitLong) {
+          const finalMsg = `(stopped after ${consecutiveFailures} failed LLM call(s) — rate limited and no other model left to try; last error: ${lastStepError || "unknown"}.)`;
+          callbacks.onModelText?.(`${finalMsg}\n`);
+          callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "error" });
+          return withState({
+            finalText: finalMsg,
+            toolCalls,
+            steps: step,
+            aborted: false,
+            usage: usageOrUndefined(),
+            finishReason: "error",
+          });
         }
       }
       if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
@@ -602,12 +819,14 @@ export async function runAgent(
           steps: step,
           aborted: false,
           usage: usageOrUndefined(),
+          finishReason: "error",
         });
       }
       // Skip this step but continue the loop (transient glitch).
       continue;
     }
 
+    if (timedOut) return timeoutResult(step + 1);
     // Reset consecutive failure counter on a successful LLM call.
     consecutiveFailures = 0;
 
@@ -620,7 +839,7 @@ export async function runAgent(
     if (result.toolCalls.length === 0) {
       // No tool calls: conversation finished
       callbacks.onDone?.(result);
-      return withState({ finalText: result.text, toolCalls, steps: step + 1, aborted: false, usage: usageOrUndefined() });
+      return withState({ finalText: result.text, toolCalls, steps: step + 1, aborted: false, usage: usageOrUndefined(), finishReason: result.finishReason ?? "stop" });
     }
 
     // Normalize tool-call ids so the assistant message and its tool results
@@ -668,14 +887,30 @@ export async function runAgent(
       callbacks.onToolStart?.(name, call.args);
       let output: string;
       let approved = true;
+      // Config hooks gate the call before any approval prompt or execution. A
+      // blocked call comes back as an ordinary tool result so the model can see
+      // why and stop trying; nothing ran.
+      const preHook = await runHooks({ kind: "beforeTool", context: hookContext, toolName: name, toolArgs: call.args });
+      if (preHook.blocked) {
+        output = `BLOCKED by beforeTool hook: ${preHook.reason ?? "no reason given"}`;
+        callbacks.onToolEnd?.(call.name, output);
+        options.trace?.write({ kind: "tool", tool: name, input: call.args, output, ms: 0, ok: false, step: step + 1 });
+        return {
+          call,
+          message: { role: "tool" as const, tool_call_id: call.id, content: output, name: call.name },
+          output,
+        };
+      }
       // Interactive approval (/approve on) gates every call. Note the marker is
       // NOT seeded here: with /approve off this returns true automatically
       // (nobody was asked), and treating an auto-yes as human consent would
       // silently neuter destructive: "ask". Only the permission path below —
       // where a reason means a human actually answered — records consent.
-      if (callbacks.confirmTool) {
-        approved = await callbacks.confirmTool(name, call.args);
-        options.trace?.write({ kind: "approve", tool: name, approved, source: "interactive", step: step + 1 });
+      let approvalStartAt: number | null = null;
+      if (confirmTool) {
+        approvalStartAt = Date.now();
+        approved = await confirmTool(name, call.args, undefined);
+        options.trace?.write({ kind: "approve", tool: name, approved, source: "interactive", step: step + 1, approvalMs: Date.now() - approvalStartAt });
       }
       const execStartedAt = Date.now();
       if (!approved) {
@@ -684,9 +919,10 @@ export async function runAgent(
         // looking for another way to do the thing.
         output = rejectedMessage(name, "you declined it at the approval prompt");
       } else {
-        output = await invokeWithApproval(call, options.toolCtx, callbacks, options.trace);
+        output = await invokeWithApproval(call, toolCtx, confirmTool, options.trace, abortable);
       }
       callbacks.onToolEnd?.(call.name, output);
+      await runHooks({ kind: "afterTool", context: hookContext, toolName: name, toolArgs: call.args, toolResult: output });
       options.trace?.write({
         kind: "tool",
         tool: name,
@@ -711,7 +947,7 @@ export async function runAgent(
 
     // Approval may arrive mid-run (permissions.destructive === "ask"), so it
     // cannot be decided before the parallel fan-out.
-    const approvalMayFire = needsApproval(options.toolCtx);
+    const approvalMayFire = needsApproval(toolCtx);
     let results: ToolResult[];
     if (
       parallelCalls.length >= PARALLEL_THRESHOLD &&
@@ -728,16 +964,22 @@ export async function runAgent(
         parallelCalls.map(async (call) => {
           let output: string;
           const execStartedAt = Date.now();
-          try {
-            output = await executeTool(call.name, call.args, options.toolCtx);
-          } catch (err: any) {
-            // This path is parallel precisely because nothing can prompt, so an
-            // approval request is an unattended refusal — not a generic error.
-            output = isApprovalRequired(err)
-              ? noPrompterMessage(call.name, err.reason)
-              : `ERROR: ${err?.message ?? String(err)}`;
+          const preHook = await runHooks({ kind: "beforeTool", context: hookContext, toolName: call.name, toolArgs: call.args });
+          if (preHook.blocked) {
+            output = `BLOCKED by beforeTool hook: ${preHook.reason ?? "no reason given"}`;
+          } else {
+            try {
+              output = await abortable(executeTool(call.name, call.args, toolCtx));
+            } catch (err: any) {
+              // This path is parallel precisely because nothing can prompt, so an
+              // approval request is an unattended refusal — not a generic error.
+              output = isApprovalRequired(err)
+                ? noPrompterMessage(call.name, err.reason)
+                : `ERROR: ${err?.message ?? String(err)}`;
+            }
           }
           callbacks.onToolEnd?.(call.name, output);
+          await runHooks({ kind: "afterTool", context: hookContext, toolName: call.name, toolArgs: call.args, toolResult: output });
           options.trace?.write({
             kind: "tool",
             tool: call.name,
@@ -774,6 +1016,17 @@ export async function runAgent(
       history.push(r.message);
     }
 
+    await runHooks({
+      kind: "afterStep",
+      context: hookContext,
+      stepIndex: step + 1,
+      toolCallCount: toolCalls,
+      maxSteps,
+      accumulatedText: result.text ?? "",
+    });
+
+    if (timedOut) return timeoutResult(step + 1);
+
     // Track what happened this step for the progress summary.
     const stepToolNames = parsed.filter((c) => c.name).map((c) => c.name);
     if (stepToolNames.length) {
@@ -795,5 +1048,5 @@ export async function runAgent(
       : `(reached max steps without completion. ${toolCalls} tool call(s) were attempted.)`;
   callbacks.onModelText?.(`\n${maxMsg}\n`);
   callbacks.onDone?.({ text: "", toolCalls: [], finishReason: "max_steps" });
-  return withState({ finalText: maxMsg, toolCalls, steps: maxSteps, aborted: false, usage: usageOrUndefined() });
+  return withState({ finalText: maxMsg, toolCalls, steps: maxSteps, aborted: false, usage: usageOrUndefined(), finishReason: "max_steps" });
 }

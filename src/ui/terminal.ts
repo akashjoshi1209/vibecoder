@@ -3,7 +3,8 @@ import fs from "node:fs";
 
 export type KeyEvent =
   | { kind: "char"; char: string }
-  | { kind: "enter" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "tab" | "esc" | "ctrl-c" | "ctrl-v" | "ctrl-l" | "ctrl-w" | "ctrl-u" | "ctrl-right" | "ctrl-left" }
+  | { kind: "paste"; text: string }
+  | { kind: "enter" | "newline" | "backspace" | "delete" | "left" | "right" | "up" | "down" | "home" | "end" | "pageup" | "pagedown" | "tab" | "esc" | "ctrl-c" | "ctrl-v" | "ctrl-l" | "ctrl-w" | "ctrl-u" | "ctrl-right" | "ctrl-left" }
   | { kind: "scrollup" | "scrolldown" }
   | { kind: "unknown"; raw: string };
 
@@ -27,7 +28,9 @@ function isWideCP(cp: number): boolean {
   if (
     (cp >= 0x1100 && cp <= 0x115f) ||
     (cp >= 0x2300 && cp <= 0x23ff) ||
-    (cp >= 0x2500 && cp <= 0x25ff) ||
+    // Box-drawing (U+2500–U+257F) is single-width in terminal fonts; counting it
+    // as wide wrapped a full-width `─` separator into two rows.
+    (cp >= 0x2580 && cp <= 0x25ff) ||
     (cp >= 0x2700 && cp <= 0x27bf) ||
     (cp >= 0x2e80 && cp <= 0xa4cf) ||
     (cp >= 0xac00 && cp <= 0xd7a3) ||
@@ -275,11 +278,35 @@ export function getSize(): { rows: number; cols: number } {
   return { rows: r, cols: c };
 }
 
+type RawStdin = NodeJS.ReadStream & { setRawMode?: (mode: boolean) => void };
+
+function canSetRawMode(): boolean {
+  const stdin = process.stdin as RawStdin;
+  return !!stdin.isTTY && typeof stdin.setRawMode === "function";
+}
+
 export function enableRawMode(): void {
+  // Node's built-in raw mode is the only per-keystroke, no-echo mode that
+  // exists on Windows consoles; stty alone left Windows terminals echoing
+  // typed keys over the placeholder until Enter.
+  if (canSetRawMode()) {
+    try {
+      (process.stdin as RawStdin).setRawMode!(true);
+    } catch {
+      /* fall back to stty */
+    }
+  }
   ttyStty(["raw", "-echo"]);
 }
 
 export function restoreTerminal(): void {
+  if (canSetRawMode()) {
+    try {
+      (process.stdin as RawStdin).setRawMode!(false);
+    } catch {
+      /* ignore */
+    }
+  }
   if (!hasControllingTty()) return;
   try {
     ttyStty(["sane"]);
@@ -369,12 +396,18 @@ function csiKey(bytes: number[]): KeyEvent {
     if (p === 4) return { kind: "end" };
     if (p === 5) return { kind: "pageup" };
     if (p === 6) return { kind: "pagedown" };
+    // xterm modifyOtherKeys: CSI 27 ; 2 ; 13 ~ = Shift+Enter
+    if (p === 27 && params[1] === "2" && params[2] === "13") return { kind: "newline" };
   }
+  // CSI-u (kitty / WezTerm / foot): CSI 13 ; 2 u = Shift+Enter
+  if (final === 0x75 && params[0] === "13" && params[1] === "2") return { kind: "newline" };
   return { kind: "unknown", raw: `CSI${params.join(";")}${String.fromCharCode(final)}` };
 }
 
 export class KeyParser {
   private hold: number[] = [];
+  /** Bytes collected between ESC[200~ and ESC[201~ (bracketed paste). */
+  private paste: number[] | null = null;
 
   feed(bytes: number[]): KeyEvent[] {
     const all = [...this.hold, ...bytes];
@@ -383,6 +416,27 @@ export class KeyParser {
     this.hold = [];
 
     while (i < all.length) {
+      if (this.paste !== null) {
+        // Inside a bracketed paste: look for the ESC[201~ terminator, which may
+        // arrive in a later chunk; everything before it is literal text.
+        let end = -1;
+        for (let j = i; j + 5 < all.length; j++) {
+          if (all[j] === 0x1b && all[j + 1] === 0x5b && all[j + 2] === 0x32 && all[j + 3] === 0x30 && all[j + 4] === 0x31 && all[j + 5] === 0x7e) {
+            end = j;
+            break;
+          }
+        }
+        if (end === -1) {
+          this.paste.push(...all.slice(i));
+          i = all.length;
+          break;
+        }
+        this.paste.push(...all.slice(i, end));
+        out.push({ kind: "paste", text: Buffer.from(this.paste).toString("utf8") });
+        this.paste = null;
+        i = end + 6;
+        continue;
+      }
       const b = all[i];
       if (b !== 0x1b) {
         out.push(singleKey(b));
@@ -397,6 +451,12 @@ export class KeyParser {
         break;
       }
       if (rest[0] === 0x5b) {
+        // Bracketed paste start: ESC [ 2 0 0 ~
+        if (rest[1] === 0x32 && rest[2] === 0x30 && rest[3] === 0x30 && rest[4] === 0x7e) {
+          this.paste = [];
+          i += 6;
+          continue;
+        }
         // CSI ...: find final byte
         let fin = -1;
         for (let j = 1; j < rest.length; j++) {

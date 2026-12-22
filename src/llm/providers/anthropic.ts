@@ -3,28 +3,51 @@ import { withTimeout, LLMTimeoutError, type TimeoutSpec } from "../timeout";
 import { isTransientRateLimit, isLongRateLimitWindow, parseRetryAfter, sleepAbortable } from "../retry";
 import { parseToolArguments } from "../args";
 
-export function mapToAnthropic(messages: ChatOptions["messages"]): any[] {
-  const out: any[] = [];
+function parseDataUrl(url: string): { mediaType: string; data: string } | null {
+  const m = /^data:([^;,]+);base64,(.+)$/s.exec(url);
+  if (!m) return null;
+  return { mediaType: m[1], data: m[2] };
+}
+
+export function mapToAnthropic(messages: ChatOptions["messages"]): any[] {  const out: any[] = [];
+  // Anthropic requires user/assistant roles to alternate. Compaction digests,
+  // hoisted first-user messages and trimmed tails all produce consecutive
+  // same-role turns, which the API rejects with a 400. Merge them, keeping
+  // tool_result blocks ahead of any text in a user turn (the API requires
+  // tool results to lead the message that answers an assistant tool_use).
+  const append = (role: string, blocks: any[], toolResults = false): void => {
+    const last = out[out.length - 1];
+    if (last && last.role === role) {
+      if (toolResults && role === "user") {
+        const firstText = last.content.findIndex((b: any) => b.type !== "tool_result");
+        last.content.splice(firstText === -1 ? last.content.length : firstText, 0, ...blocks);
+      } else {
+        last.content.push(...blocks);
+      }
+      return;
+    }
+    out.push({ role, content: [...blocks] });
+  };
 
   for (const m of messages) {
     if (m.role === "tool") {
       // Anthropic requires all tool_result blocks for one assistant turn to be
       // grouped in a SINGLE user message. Consecutive tool messages are merged.
-      const result = {
-        type: "tool_result" as const,
-        tool_use_id: m.tool_call_id,
-        content: m.content ?? "",
-      };
-      const last = out[out.length - 1];
-      if (last && last.role === "user" && last._toolGroup) {
-        last.content.push(result);
-      } else {
-        out.push({ role: "user", content: [result], _toolGroup: true });
-      }
+      append(
+        "user",
+        [{ type: "tool_result" as const, tool_use_id: m.tool_call_id, content: m.content ?? "" }],
+        true,
+      );
       continue;
     }
 
     const content: any[] = [];
+    if (m.images && m.images.length) {
+      for (const url of m.images) {
+        const parsed = parseDataUrl(url);
+        if (parsed) content.push({ type: "image", source: { type: "base64", media_type: parsed.mediaType, data: parsed.data } });
+      }
+    }
     if (m.content) content.push({ type: "text", text: m.content });
     if (m.tool_calls && m.tool_calls.length) {
       for (const tc of m.tool_calls) {
@@ -39,11 +62,9 @@ export function mapToAnthropic(messages: ChatOptions["messages"]): any[] {
     // A persisted assistant message may have neither text nor tool calls;
     // Anthropic rejects an empty content array, so emit a placeholder block.
     if (content.length === 0) content.push({ type: "text", text: "" });
-    out.push({ role: m.role, content });
+    append(m.role, content);
   }
 
-  // Strip the internal grouping marker.
-  for (const m of out) delete m._toolGroup;
   return out;
 }
 
@@ -92,7 +113,7 @@ export class AnthropicProvider implements LLMProvider {
       return await withTimeout(timeoutOpts, async (signal, markData) => {
         const maxAttempts = (this.config.maxRateLimitRetries ?? 2) + 1;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const res = await fetch(`${this.config.baseURL}/messages`, {
+          const res = await fetch(`${this.config.baseURL.replace(/\/+$/, "")}/messages`, {
             method: "POST",
             headers,
             body: JSON.stringify(body),

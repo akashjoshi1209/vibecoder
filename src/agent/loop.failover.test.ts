@@ -8,7 +8,7 @@
 //    continue the turn on another configured provider.
 import { describe, expect, test, afterEach } from "bun:test";
 import { OpenAICompatibleProvider } from "../llm/providers/openai-compatible";
-import { RateLimitError, type ProviderConfig } from "../llm/types";
+import { ContextTooLargeError, RateLimitError, type ProviderConfig } from "../llm/types";
 import { runAgent } from "./loop";
 import type { ToolContext } from "../tools/registry";
 import type { ChatOptions, ChatChunk, StreamResult } from "../llm/types";
@@ -176,5 +176,150 @@ describe("runAgent — error surfacing and provider failover", () => {
     );
     expect(result.finalText).toContain("network unreachable");
     expect(result.failoverTo).toBeUndefined();
+  });
+
+  test("chained failover: when the side switched to also fails, the next candidate is tried", async () => {
+    // heavy (long-window 429) → chat (long-window 429) → local model answers.
+    const longLimited = async (): Promise<StreamResult> => {
+      throw new RateLimitError(429, "Rate limited (HTTP 429): TPD exceeded. Try again in 32m.", true);
+    };
+    const tried: string[] = ["heavy-model"];
+    const offered: string[] = [];
+    const failover = async () => {
+      offered.push(tried.length === 1 ? "chat-model" : "local-model");
+      if (tried.length === 1) {
+        tried.push("chat-model");
+        return { provider: longLimited, model: "chat-model" };
+      }
+      tried.push("local-model");
+      return { provider: okProvider("finished locally"), model: "local-model" };
+    };
+    const result = await runAgent(
+      { ...base, provider: longLimited, model: "heavy-model", onProviderFailover: failover },
+      { maxSteps: 10 },
+    );
+    expect(offered).toEqual(["chat-model", "local-model"]);
+    expect(result.failoverTo).toBe("local-model");
+    expect(result.finalText).toBe("finished locally");
+  });
+
+  test("long rate-limit with no fallback left stops at once instead of retrying the exhausted endpoint", async () => {
+    let calls = 0;
+    let switches = 0;
+    const rateLimited = async (): Promise<StreamResult> => {
+      calls++;
+      throw new RateLimitError(429, "Rate limited (HTTP 429): TPD exceeded. Try again in 32m.", true);
+    };
+    const result = await runAgent(
+      {
+        ...base,
+        provider: rateLimited,
+        onProviderFailover: async () => {
+          switches++;
+          // One other side exists; after it fails too the caller has no candidates.
+          return switches === 1 ? { provider: rateLimited, model: "other-model" } : null;
+        },
+      },
+      { maxSteps: 10 },
+    );
+    // one call on the primary, one on the switched-to side, then stop — no
+    // third, fourth or fifth request to models that are both out of quota.
+    expect(calls).toBe(2);
+    expect(result.finalText).toContain("no other model left to try");
+    expect(result.finalText).toContain("TPD");
+  });
+});
+
+describe("runAgent — failover adopts the new side's limits", () => {
+  const longWindow = async (): Promise<StreamResult> => {
+    throw new RateLimitError(429, "Rate limited (HTTP 429): TPD exceeded. Try again in 32m.", true);
+  };
+
+  test("a side whose cap cannot fit the prompt is skipped after one 413, and the next side runs uncapped", async () => {
+    // ~600 estimated tokens: untrimmable, and alone larger than the chat cap below.
+    const longSystem = "word ".repeat(400);
+    let chatCalls = 0;
+    const chatSide = async (): Promise<StreamResult> => {
+      chatCalls++;
+      throw new ContextTooLargeError(413, "Request too large (HTTP 413): input tokens per minute (ITPM): Limit 100, Requested 650");
+    };
+    let localSeen: ChatOptions | undefined;
+    const localSide = async (opts: ChatOptions, onChunk: (c: ChatChunk) => void): Promise<StreamResult> => {
+      localSeen = opts;
+      onChunk({ content: "finished locally" });
+      return { text: "finished locally", toolCalls: [], finishReason: "stop" };
+    };
+    const reasons: string[] = [];
+    const result = await runAgent(
+      {
+        ...base,
+        provider: longWindow,
+        systemPrompt: longSystem,
+        noTools: true,
+        onProviderFailover: async (why) => {
+          reasons.push(why);
+          if (reasons.length === 1) {
+            return { provider: chatSide, model: "chat-model", maxInputTokens: 100000, maxInputTokensPerMinute: 100 };
+          }
+          return { provider: localSide, model: "local-model" };
+        },
+      },
+      { maxSteps: 5 },
+    );
+    expect(reasons).toEqual(["rate limit", "context too large"]);
+    // The chat side's per-minute cap (100) cannot fit system + tools: one
+    // attempt, then straight on — instead of three identical 413 retries.
+    expect(chatCalls).toBe(1);
+    expect(result.finalText).toBe("finished locally");
+    expect(result.failoverTo).toBe("local-model");
+    // The local side has no caps, so nothing was trimmed on the way over.
+    expect(localSeen?.messages.map((m) => m.content)).toEqual([longSystem, "build something"]);
+  });
+
+  test("adopting the new side's tighter cap trims the messages sent to it", async () => {
+    const longHistory = "context ".repeat(1500); // ~3000 estimated tokens
+    let seen: ChatOptions | undefined;
+    const chatSide = async (opts: ChatOptions, onChunk: (c: ChatChunk) => void): Promise<StreamResult> => {
+      seen = opts;
+      onChunk({ content: "trimmed answer" });
+      return { text: "trimmed answer", toolCalls: [], finishReason: "stop" };
+    };
+    const result = await runAgent(
+      {
+        ...base,
+        provider: longWindow,
+        noTools: true,
+        initialMessages: [{ role: "user", content: longHistory }],
+        onProviderFailover: async () => ({
+          provider: chatSide,
+          model: "chat-model",
+          maxInputTokens: 900,
+          maxInputTokensPerMinute: 900,
+        }),
+      },
+      { maxSteps: 5 },
+    );
+    expect(result.finalText).toBe("trimmed answer");
+    const sent = seen?.messages[seen.messages.length - 1]?.content ?? "";
+    expect(sent.length).toBeLessThan(longHistory.length);
+    expect(sent.endsWith("…[trimmed]")).toBe(true);
+  });
+
+  test("a route capped only per minute is trimmed by that cap too", async () => {
+    let seen: ChatOptions | undefined;
+    const big = "hello ".repeat(800); // ~1400 estimated tokens
+    const provider = async (opts: ChatOptions, onChunk: (c: ChatChunk) => void): Promise<StreamResult> => {
+      seen = opts;
+      onChunk({ content: "ok" });
+      return { text: "ok", toolCalls: [], finishReason: "stop" };
+    };
+    const result = await runAgent(
+      { ...base, provider, noTools: true, maxInputTokensPerMinute: 900, initialMessages: [{ role: "user", content: big }] },
+      { maxSteps: 2 },
+    );
+    expect(result.finalText).toBe("ok");
+    const sent = seen?.messages[seen.messages.length - 1]?.content ?? "";
+    expect(sent.length).toBeLessThan(big.length);
+    expect(sent.endsWith("…[trimmed]")).toBe(true);
   });
 });

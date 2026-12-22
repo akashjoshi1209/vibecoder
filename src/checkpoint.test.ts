@@ -130,6 +130,18 @@ describe("createCheckpoint", () => {
     expect(cp.gitSha).toBeNull();
   });
 
+  test("bounds the no-git scan on a large directory", async () => {
+    const big = mkdtempSync(join(tmpdir(), "vc-cp-big-"));
+    try {
+      for (let i = 0; i < 450; i++) writeFileSync(join(big, `f${i}.txt`), "x");
+      const cp = await createCheckpoint({ sessionId: "s-big", cwd: big });
+      expect(cp.files.length).toBeGreaterThan(0);
+      expect(cp.files.length).toBeLessThanOrEqual(400);
+    } finally {
+      rmSync(big, { recursive: true, force: true });
+    }
+  });
+
   test("scans the filesystem when there is no repo", async () => {
     writeFileSync(join(plain, "loose.txt"), "x\n");
     const cp = await createCheckpoint({ sessionId: "s5", cwd: plain });

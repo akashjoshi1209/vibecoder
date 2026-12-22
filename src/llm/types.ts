@@ -12,6 +12,9 @@ export interface Message {
   tool_calls?: ToolCall[];
   tool_call_id?: string;
   name?: string;
+  /** Attached images as data: URLs (`data:image/png;base64,...`). Kept beside
+   *  `content` (a string) so token counting, compaction and sessions stay text. */
+  images?: string[];
 }
 
 export interface ChatChunk {
@@ -61,13 +64,16 @@ export interface ToolDefinition {
 }
 
 export interface ProviderConfig {
-  type: "openai-compatible" | "anthropic";
+  type: "openai-compatible" | "anthropic" | "ollama";
   baseURL: string;
   apiKeyEnv: string;
   models: string[];
   timeoutMs?: number;
   timeoutIdleMs?: number;
   maxRateLimitRetries?: number;
+  /** Context window in tokens. Ollama only: sent as num_ctx. Ollama's own
+   *  default (4096) is smaller than the system prompt + tool schemas. */
+  contextLength?: number;
 }
 
 export interface StreamResult {

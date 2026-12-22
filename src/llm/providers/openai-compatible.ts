@@ -24,6 +24,12 @@ export class OpenAICompatibleProvider implements LLMProvider {
           role: m.role,
           content: m.content ?? (m.role === "assistant" ? "" : null),
         };
+        if (m.images && m.images.length && m.role === "user") {
+          msg.content = [
+            { type: "text", text: m.content ?? "" },
+            ...m.images.map((url) => ({ type: "image_url", image_url: { url } })),
+          ];
+        }
         if (m.tool_calls && m.tool_calls.length) {
           msg.tool_calls = m.tool_calls.map((tc) => ({
             id: tc.id,
@@ -52,7 +58,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
       return await withTimeout(timeoutOpts, async (signal, markData) => {
         const maxAttempts = (this.config.maxRateLimitRetries ?? 2) + 1;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
-          const res = await fetch(`${this.config.baseURL}/chat/completions`, {
+          const res = await fetch(`${this.config.baseURL.replace(/\/+$/, "")}/chat/completions`, {
             method: "POST",
             headers,
             body: JSON.stringify(body),

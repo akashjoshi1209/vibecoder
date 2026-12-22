@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { executeTool, type ToolContext } from "./registry";
+import { resolvePermissions, permissionAudit } from "../permissions";
 
 // importing files.ts triggers side-effect registration
 import "./files";
@@ -105,10 +106,33 @@ describe("edit_file", () => {
     expect(res).toMatch("ERROR");
   });
 
+  test("replacement text containing $ patterns is inserted literally", async () => {
+    setup();
+    const path = join(tmpDir, "dollar.txt");
+    await executeTool("write_file", { path, content: "const price = 10;" }, ctx);
+    const res = await executeTool("edit_file", { path, oldString: "10", newString: "price.replace(/x/, '$&$$')" }, ctx);
+    expect(res).toMatch("replaced 1");
+    expect(readFileSync(path, "utf8")).toBe("const price = price.replace(/x/, '$&$$');");
+  });
+
   test("returns error when file not found", async () => {
     setup();
     const res = await executeTool("edit_file", { path: join(tmpDir, "nope.txt"), oldString: "x", newString: "y" }, ctx);
     expect(res).toMatch("ERROR");
+  });
+
+  test("write and edit outside a workspace-scoped root are refused under fs.write", async () => {
+    setup();
+    const perms = resolvePermissions({ permissions: { filesystem: "workspace" } }, tmpDir);
+    const scoped: ToolContext = { cwd: tmpDir, permissions: perms };
+    const outside = join(tmpDir, "..", `vc-files-escape-${process.pid}.txt`);
+    const w = await executeTool("write_file", { path: outside, content: "x" }, scoped);
+    expect(w).toContain("BLOCKED");
+    expect(existsSync(outside)).toBe(false);
+    const e = await executeTool("edit_file", { path: outside, oldString: "a", newString: "b" }, scoped);
+    expect(e).toContain("BLOCKED");
+    const decisions = permissionAudit().filter((d) => d.domain === "fs.write" && d.action === "deny");
+    expect(decisions.length).toBeGreaterThan(0);
   });
 });
 

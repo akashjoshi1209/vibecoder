@@ -2,7 +2,7 @@ import { registerTool, type ToolContext } from "./registry";
 import { resolve, pathDenied } from "./fs-utils";
 import { dirname, join } from "node:path";
 import { existsSync, mkdirSync, readdirSync, statSync } from "node:fs";
-import { readFile as readFileAsync, writeFile as writeFileAsync } from "node:fs/promises";
+import { readFile as readFileAsync, stat, writeFile as writeFileAsync } from "node:fs/promises";
 import { isSelfFile, isProtectedFile, auditSelfEdit } from "../self-edit";
 import { recordChange, isChangeStorePath } from "../changelog";
 
@@ -16,11 +16,33 @@ async function fileText(p: string): Promise<string> {
 
 async function fileExists(p: string): Promise<boolean> {
   try {
-    await readFileAsync(p);
+    await stat(p);
     return true;
   } catch {
     return false;
   }
+}
+
+// Last-seen signature for files this process has read or written. An edit or
+// overwrite of a file another process changed in the meantime is refused so the
+// agent re-reads instead of clobbering fresh work.
+const lastSeen = new Map<string, string>();
+
+async function fileSig(p: string): Promise<string | null> {
+  try {
+    const s = await stat(p);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return null;
+  }
+}
+
+async function staleError(p: string): Promise<string | null> {
+  const seen = lastSeen.get(p);
+  if (!seen) return null;
+  const cur = await fileSig(p);
+  if (!cur || cur === seen) return null;
+  return `ERROR: ${p} changed on disk since it was last read. Call read_file on it again before editing or overwriting.`;
 }
 
 function protectedError(p: string): string {
@@ -82,7 +104,7 @@ registerTool({
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const p = args.path ? resolve(String(args.path), ctx) : ctx.cwd;
-    const denied = pathDenied(p, ctx);
+    const denied = pathDenied(p, ctx, "fs.read", "list_dir");
     if (denied) return denied;
     let entries;
     try {
@@ -134,10 +156,12 @@ registerTool({
   },
   async run(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     const p = resolve(String(args.path), ctx);
-    const denied = pathDenied(p, ctx);
+    const denied = pathDenied(p, ctx, "fs.read", "read_file");
     if (denied) return denied;
     if (!(await fileExists(p))) return `ERROR: file not found: ${p}`;
     const text = await fileText(p);
+    const sig = await fileSig(p);
+    if (sig) lastSeen.set(p, sig);
     const lines = text.split("\n");
     const totalLines = lines.length;
     // Offset 0 (or a negative/NaN value) then `lines.slice(-1)` would read the
@@ -147,7 +171,6 @@ registerTool({
     const limit = Math.max(0, Number(args.limit ?? 2000) || 2000);
     const slice = lines.slice(offset - 1, offset - 1 + limit);
     const shown = slice.length;
-    const note = shown < limit && shown < totalLines - offset + 1 ? "" : "";
     const out = slice.map((l, i) => `${offset + i}: ${l}`).join("\n");
     return shown < totalLines - offset + 1 && limit > 0
       ? out + `\n...(${totalLines - offset + 1 - shown} more line(s) not shown)`
@@ -176,15 +199,19 @@ registerTool({
     if (ctx.planPhase)
       return `BLOCKED IN PLAN MODE: write_file is disabled while investigating. Record what you would write in your PLAN (FILES: ...) instead; the human approves before any file is touched.`;
     const p = resolve(String(args.path), ctx);
-    const denied = pathDenied(p, ctx);
+    const denied = pathDenied(p, ctx, "fs.write", "write_file");
     if (denied) return denied;
     const content = String(args.content ?? "");
     const guard = await preWriteNote(p, content);
     if (!guard.ok) return guard.note;
+    const stale = await staleError(p);
+    if (stale) return stale;
     // Capture the pre-image before the write lands; after this point it is gone.
     const before = (await fileExists(p)) ? await fileText(p) : null;
     mkdirSync(dirname(p), { recursive: true });
     await writeFileAsync(p, content, "utf8");
+    const sig = await fileSig(p);
+    if (sig) lastSeen.set(p, sig);
     const trail = await logChange("write_file", p, ctx, before, content, before === null ? "created" : `overwrote ${before.length} bytes`);
     return `Wrote ${content.length} bytes to ${p}\n${trail}${guard.note ? "\n" + guard.note : ""}`;
   },
@@ -213,7 +240,7 @@ registerTool({
     if (ctx.planPhase)
       return `BLOCKED IN PLAN MODE: edit_file is disabled while investigating. Describe the exact change in your PLAN instead; the human approves before any file is touched.`;
     const p = resolve(String(args.path), ctx);
-    const denied = pathDenied(p, ctx);
+    const denied = pathDenied(p, ctx, "fs.write", "edit_file");
     if (denied) return denied;
     const oldString = String(args.oldString ?? "");
     const newString = String(args.newString ?? "");
@@ -221,6 +248,8 @@ registerTool({
     if (!(await fileExists(p))) return `ERROR: file not found: ${p}`;
     if (isProtectedFile(p)) return protectedError(p);
     if (isChangeStorePath(p)) return changeStoreError(p);
+    const stale = await staleError(p);
+    if (stale) return stale;
     const text = await fileText(p);
     if (!oldString) return `ERROR: oldString cannot be empty`;
     const count = text.split(oldString).length - 1;
@@ -230,9 +259,13 @@ registerTool({
       updated = text.split(oldString).join(newString);
     } else {
       if (count > 1) return `ERROR: found ${count} matches; provide more surrounding context (oldString must be unique) or set replaceAll=true to replace all`;
-      updated = text.replace(oldString, newString);
+      // Function replacer: a string replacement would interpret `$&`, `$1`,
+      // `$$` in newString as patterns and corrupt code containing them.
+      updated = text.replace(oldString, () => newString);
     }
     await writeFileAsync(p, updated, "utf8");
+    const sig = await fileSig(p);
+    if (sig) lastSeen.set(p, sig);
     const replaced = replaceAll ? count : 1;
     const note = isSelfFile(p)
       ? auditSelfEdit("edit_file", p, text, updated, `replaced ${replaced} occurrence${replaced > 1 ? "s" : ""}`)

@@ -107,7 +107,8 @@ describe("runChildLoop", () => {
     expect(r.ok).toBe(true);
     const msgs = captured[0];
     expect(msgs[0].role).toBe("system");
-    expect(String(msgs[0].content)).toBe("child system prompt");
+    expect(String(msgs[0].content)).toContain("child system prompt");
+    expect(String(msgs[0].content)).toContain('"stub/model"');
     const user = String(msgs[1].content);
     expect(user).toContain("- repo: vibecoder");
     expect(user).toContain("- note: be brief");

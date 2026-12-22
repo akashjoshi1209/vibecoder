@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { executeTool, type ToolContext } from "./registry";
-import { decide, permissionAudit, resolvePermissions } from "../permissions";
+import { clearPermissionAudit, decide, permissionAudit, resolvePermissions } from "../permissions";
 import { isSandboxScratch, redirectTargets } from "./bash";
 import { runAgent } from "../agent/loop";
 import type { StreamResult } from "../llm/types";
@@ -18,7 +18,18 @@ let dirs: string[] = [];
 function sandboxCtx(): { ctx: ToolContext; dir: string } {
   const d = mkdtempSync(join(tmpdir(), "vc-sandbox-"));
   dirs.push(d);
-  return { ctx: { cwd: d, permissions: resolvePermissions({ permissions: { filesystem: "workspace" } } as never, d) }, dir: d };
+  // Sandbox on, destructive/network explicitly allowed so these tests exercise
+  // the workspace write-allowlist rather than the destructive "ask" gate.
+  return {
+    ctx: {
+      cwd: d,
+      permissions: resolvePermissions(
+        { permissions: { destructive: "allow", network: "allow", filesystem: "workspace" } } as never,
+        d,
+      ),
+    },
+    dir: d,
+  };
 }
 afterAll(() => {
   for (const d of dirs) rmSync(d, { recursive: true, force: true });
@@ -30,6 +41,11 @@ describe("redirectTargets", () => {
     expect(redirectTargets("echo hi > out.txt")).toEqual(["out.txt"]);
     expect(redirectTargets("a && b >> logs/x")).toEqual(["logs/x"]);
     expect(redirectTargets("make 2> err.log")).toEqual(["err.log"]);
+  });
+
+  test("extracts bash clobber (>|) redirects", () => {
+    expect(redirectTargets("echo hi >| out.txt")).toEqual(["out.txt"]);
+    expect(redirectTargets("echo hi >|/tmp/x")).toEqual(["/tmp/x"]);
   });
 
   test("fd duplication writes nothing and is not a target", () => {
@@ -61,7 +77,7 @@ describe("isSandboxScratch", () => {
 
 describe("sandbox.write decisions", () => {
   test("sandbox off (filesystem not workspace-scoped) always allows", () => {
-    const perms = resolvePermissions({} as never, join(tmpdir(), "vc-full"));
+    const perms = resolvePermissions({ permissions: { filesystem: "full" } } as never, join(tmpdir(), "vc-full"));
     const d = decide({ domain: "sandbox.write", path: "/etc/passwd", perms });
     expect(d.rule).toBe("sandbox=off");
     expect(d.action).toBe("allow");
@@ -91,6 +107,9 @@ describe("bash in sandbox mode", () => {
     const { ctx, dir } = sandboxCtx();
     const victim = join(dir, "..", `vc-sandbox-escape-${process.pid}.txt`);
     scratchFiles.push(victim);
+    // The audit ring is bounded at 200 and shared across test files in one
+    // process, so start from empty or "length grew" is order-dependent.
+    clearPermissionAudit();
     const before = permissionAudit().length;
     await expect(
       executeTool("bash", { command: `echo escaped > ../vc-sandbox-escape-${process.pid}.txt` }, ctx),

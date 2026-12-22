@@ -10,6 +10,9 @@ import {
   checkNetworkCommand,
   parseCommands,
   filterEnv,
+  matchPermissionRule,
+  escapeGlob,
+  decide,
 } from "./permissions";
 import "./tools/bash";
 
@@ -17,6 +20,15 @@ const deny = resolvePermissions(
   { permissions: { destructive: "deny", network: "deny", filesystem: "workspace" } },
   "/tmp/ws",
 );
+
+describe("resolvePermissions defaults", () => {
+  test("omitted permissions block fails closed and stays workspace-scoped", () => {
+    const p = resolvePermissions({}, "/tmp/ws");
+    expect(p.destructive).toBe("ask");
+    expect(p.network).toBe("deny");
+    expect(p.filesystem).toBe("workspace");
+  });
+});
 
 describe("parseCommands", () => {
   test("finds commands inside subshells and backticks", () => {
@@ -115,7 +127,7 @@ describe("checkDestructiveCommand", () => {
   });
 
   test("allow mode short-circuits", () => {
-    const allow = resolvePermissions({}, "/tmp");
+    const allow = resolvePermissions({ permissions: { destructive: "allow" } }, "/tmp");
     expect(checkDestructiveCommand("rm -rf x", allow)).toBeNull();
   });
 
@@ -267,5 +279,75 @@ describe("filterEnv", () => {
   test("no permissions object still filters", () => {
     const out = filterEnv(env, undefined);
     expect(out.GROQ_API_KEY).toBeUndefined();
+  });
+});
+
+describe("permission rules", () => {
+  test("escapeGlob makes a literal match only itself", () => {
+    const perms = resolvePermissions(
+      { permissions: { rules: [{ tool: "bash", match: escapeGlob("echo * hi"), action: "allow" }] } },
+      "/tmp",
+    );
+    expect(matchPermissionRule(perms, "bash", "echo * hi")?.action).toBe("allow");
+    expect(matchPermissionRule(perms, "bash", "echo anything hi")).toBeNull();
+  });
+
+  test("deny outranks allow regardless of rule order", () => {
+    const perms = resolvePermissions(
+      {
+        permissions: {
+          rules: [
+            { tool: "bash", match: "git *", action: "allow" },
+            { tool: "bash", match: "git push *", action: "deny" },
+          ],
+        },
+      },
+      "/tmp",
+    );
+    expect(matchPermissionRule(perms, "bash", "git status")?.action).toBe("allow");
+    expect(matchPermissionRule(perms, "bash", "git push origin main")?.action).toBe("deny");
+  });
+
+  test("tool scoping: a rule for one tool does not apply to another", () => {
+    const perms = resolvePermissions(
+      { permissions: { rules: [{ tool: "write_file", match: "*.md", action: "allow" }] } },
+      "/tmp",
+    );
+    expect(matchPermissionRule(perms, "write_file", "/tmp/x.md")?.action).toBe("allow");
+    expect(matchPermissionRule(perms, "edit_file", "/tmp/x.md")).toBeNull();
+  });
+
+  test("decide denies on a deny rule and remembers an allow for an ask", () => {
+    const perms = resolvePermissions(
+      {
+        permissions: {
+          destructive: "ask",
+          rules: [
+            { tool: "bash", match: "rm -rf build", action: "allow" },
+            { tool: "bash", match: "rm -rf /", action: "deny" },
+          ],
+        },
+      },
+      "/tmp",
+    );
+    const allowed = decide({
+      domain: "shell.destructive",
+      perms,
+      reason: "recursive delete",
+      interactive: true,
+      tool: "bash",
+      subject: "rm -rf build",
+    });
+    expect(allowed.action).toBe("allow");
+    expect(allowed.rule).toContain("rule:allow");
+
+    const denied = decide({
+      domain: "shell.exec",
+      perms,
+      tool: "bash",
+      subject: "rm -rf /",
+    });
+    expect(denied.action).toBe("deny");
+    expect(denied.rule).toContain("rule:deny");
   });
 });

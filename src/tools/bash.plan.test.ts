@@ -29,10 +29,18 @@ describe("plan mode refuses state changes", () => {
     "apt-get install curl",
     "sudo rm -rf x",
     "echo x > f",
+    "echo x >| f",
     "echo x | tee f",
     "truncate -s 0 f",
     "kill 1234",
     "systemctl stop nginx",
+    // Interpreters, shells and build/test runners execute arbitrary code, so
+    // the plan-mode read-only allowlist refuses them (not just package installs).
+    "bun test",
+    "go build ./...",
+    "cargo test",
+    "node script.js",
+    "python3 manage.py",
   ];
   for (const cmd of blocked) {
     test(`blocks: ${JSON.stringify(cmd)}`, () => {
@@ -53,13 +61,10 @@ describe("plan mode permits investigation", () => {
     "git branch",
     "git remote -v",
     "git tag",
-    "bun test",
-    "go build ./...",
-    "cargo test",
-    "node script.js",
-    "python3 manage.py",
     "wc -l src/*.ts",
     "echo hi > /dev/null",
+    "echo hi >| /dev/null",
+    "git status 2>&1",
   ];
   for (const cmd of allowed) {
     test(`allows: ${cmd}`, () => {

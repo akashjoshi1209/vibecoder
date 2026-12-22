@@ -4,6 +4,7 @@
 // parent: a failed child is a failed result, nothing more.
 import { registerTool, type ToolContext } from "./registry";
 import type { ChildLoopResult, ChildLoopSpec } from "../queue-runner";
+import { createWorktree, loadAgentPreset, type Worktree } from "../agents";
 
 const MAX_TASKS = 4;
 const DEFAULT_BUDGET = 12;
@@ -63,6 +64,16 @@ registerTool({
                   type: "number",
                   description: "Wall-clock cap for this child (default 120000, max 600000).",
                 },
+                agent: {
+                  type: "string",
+                  description:
+                    "Optional preset name from .vibecoder/agents/<name>.md — supplies this child's system prompt (and default budget / worktree isolation).",
+                },
+                worktree: {
+                  type: "boolean",
+                  description:
+                    "When true, run this child in its own detached git worktree (temp copy of HEAD) so edits never touch the live tree; the worktree path is reported back.",
+                },
               },
               required: ["prompt"],
             },
@@ -87,16 +98,32 @@ registerTool({
     }
 
     const specs: ChildLoopSpec[] = [];
+    const worktrees: (Worktree | null)[] = [];
     for (let i = 0; i < raw.length; i++) {
       const t = (raw[i] ?? {}) as Record<string, unknown>;
       const prompt = String(t.prompt ?? "").trim();
       if (!prompt) return `ERROR: task ${i + 1} has an empty prompt`;
+      const agentName = typeof t.agent === "string" && t.agent.trim() ? t.agent.trim() : undefined;
+      const preset = agentName ? loadAgentPreset(ctx.cwd, agentName) : null;
+      if (agentName && !preset) {
+        return `ERROR: task ${i + 1}: unknown agent preset "${agentName}" (looked in .vibecoder/agents/ and ~/.vibecoder/agents/)`;
+      }
+      let childCwd = ctx.cwd;
+      let wt: Worktree | null = null;
+      if (t.worktree === true || preset?.worktree) {
+        const created = await createWorktree(ctx.cwd);
+        if (!created.ok) return `ERROR: task ${i + 1}: cannot isolate in a worktree: ${created.error}`;
+        wt = created.worktree;
+        childCwd = wt.path;
+      }
+      worktrees.push(wt);
       specs.push({
         prompt,
         inputs: (t.inputs as Record<string, unknown> | undefined) ?? undefined,
-        budget: typeof t.budget === "number" ? t.budget : undefined,
+        budget: typeof t.budget === "number" ? t.budget : preset?.budget,
         timeoutMs: typeof t.timeoutMs === "number" ? t.timeoutMs : undefined,
-        cwd: ctx.cwd,
+        cwd: childCwd,
+        systemPrompt: preset?.systemPrompt || undefined,
         // Each child records into its own sibling trace file so the fan-out
         // never interleaves records inside one file.
         trace: ctx.trace?.subTrace(`task-${i + 1}`),
@@ -130,15 +157,25 @@ registerTool({
       }),
     );
 
-    const lines = results.map((r, i) => {
+    const lines: string[] = [];
+    for (let i = 0; i < results.length; i++) {
+      const r = results[i];
       const head =
         `task ${i + 1} ${r.ok ? "ok" : "FAILED"} · ${r.steps} step(s) · ` +
         `${r.toolCalls} tool call(s) · ${(r.ms / 1000).toFixed(1)}s`;
       const body = r.ok
         ? clip(r.finalText || "(no output)")
         : clip(r.finalText || `error: ${r.error ?? "failed"}`);
-      return `${head}\n${indent(body, 2)}`;
-    });
+      const wt = worktrees[i];
+      let wtNote = "";
+      if (wt) {
+        // Failed children leave nothing worth keeping; successful work stays in
+        // its worktree for the caller to inspect or merge.
+        if (r.ok) wtNote = `\n  worktree (kept): ${wt.path}`;
+        else await wt.remove();
+      }
+      lines.push(`${head}\n${indent(body, 2)}${wtNote}`);
+    }
     const okCount = results.filter((r) => r.ok).length;
     return (
       `${lines.join("\n\n")}\n\n` +

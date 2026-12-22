@@ -1,5 +1,5 @@
 import { describe, expect, test, afterEach, beforeEach } from "bun:test";
-import { deepMerge, isPlainObject, loadConfig, configPaths, loadJsonFile, FALLBACK_CONFIG } from "./config";
+import { deepMerge, isPlainObject, loadConfig, configPaths, loadJsonFile, validateConfig, FALLBACK_CONFIG } from "./config";
 import { resolvePackageFile } from "./paths";
 import type { RootConfig } from "./llm/client";
 import { writeFileSync, mkdtempSync, rmSync } from "node:fs";
@@ -115,5 +115,117 @@ describe("loadConfig", () => {
     expect(info.userFile).toBe(join(dir, "config.json"));
     const cfg = await loadConfig();
     expect(cfg.provider).toBe(BUILTIN_CONFIG.provider);
+  });
+
+  test("default permissions are restrictive and workspace-scoped", async () => {
+    process.env.VIBECODER_SESSION_DIR = dir;
+    const cfg = await loadConfig();
+    expect(cfg.permissions?.destructive).toBe("ask");
+    expect(cfg.permissions?.network).toBe("deny");
+    expect(cfg.permissions?.filesystem).toBe("workspace");
+  });
+
+  test("queue auto-approval is disabled by default", async () => {
+    process.env.VIBECODER_SESSION_DIR = dir;
+    const cfg = await loadConfig();
+    expect(cfg.queue?.autoApproveExceptDestructive).toBe(false);
+  });
+});
+
+describe("execution budget config", () => {
+  const base = {
+    provider: "groq",
+    model: "m",
+    providers: {
+      groq: { type: "openai-compatible", baseURL: "http://127.0.0.1:9/v1", apiKeyEnv: "", models: ["m"] },
+    },
+  };
+
+  test("validateConfig accepts valid budgets and rejects invalid ones", () => {
+    expect(validateConfig({ ...base })).toEqual([]);
+    expect(validateConfig({ ...base, maxSteps: 40, maxTurnTimeMs: 5000 })).toEqual([]);
+    expect(validateConfig({ ...base, maxSteps: null, maxTurnTimeMs: null })).toEqual([]);
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "40"]) {
+      expect(validateConfig({ ...base, maxSteps: bad }).some((e) => e.includes("maxSteps"))).toBe(true);
+      expect(validateConfig({ ...base, maxTurnTimeMs: bad }).some((e) => e.includes("maxTurnTimeMs"))).toBe(true);
+    }
+  });
+
+  test("provider contextLength must be a positive integer when set", () => {
+    const withOllama = (contextLength: unknown) => ({
+      ...base,
+      providers: {
+        ...base.providers,
+        ollama: { type: "ollama", baseURL: "http://127.0.0.1:11434", apiKeyEnv: "", models: ["qwen3.5:9b"], contextLength },
+      },
+    });
+    expect(validateConfig(withOllama(32768))).toEqual([]);
+    expect(validateConfig(withOllama(undefined))).toEqual([]);
+    expect(validateConfig(withOllama(null))).toEqual([]);
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, "32768"]) {
+      expect(validateConfig(withOllama(bad)).some((e) => e.includes("contextLength"))).toBe(true);
+    }
+  });
+
+  test("budget values in user config.json persist across reload/restart", async () => {
+    process.env.VIBECODER_SESSION_DIR = dir;
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ maxSteps: 7, maxTurnTimeMs: 12345 }));
+    const first = await loadConfig();
+    expect(first.maxSteps).toBe(7);
+    expect(first.maxTurnTimeMs).toBe(12345);
+    // A fresh load re-reads the file from disk (no in-memory cache), like the next process start.
+    const second = await loadConfig();
+    expect(second.maxSteps).toBe(7);
+    expect(second.maxTurnTimeMs).toBe(12345);
+  });
+});
+
+describe("validateConfig for rules, hooks, and diagnostics", () => {
+  const base = {
+    provider: "groq",
+    model: "m",
+    providers: {
+      groq: { type: "openai-compatible", baseURL: "http://127.0.0.1:9/v1", apiKeyEnv: "", models: ["m"] },
+    },
+  };
+
+  test("accepts valid permission rules and rejects malformed ones", () => {
+    expect(
+      validateConfig({
+        ...base,
+        permissions: { rules: [{ tool: "bash", match: "npm *", action: "allow" }, { match: "*", action: "deny" }] },
+      }),
+    ).toEqual([]);
+    expect(validateConfig({ ...base, permissions: { rules: "nope" } }).some((e) => e.includes("permissions.rules"))).toBe(true);
+    expect(
+      validateConfig({ ...base, permissions: { rules: [{ match: "x", action: "maybe" }] } }).some((e) => e.includes("action")),
+    ).toBe(true);
+    expect(
+      validateConfig({ ...base, permissions: { rules: [{ match: "", action: "allow" }] } }).some((e) => e.includes("match")),
+    ).toBe(true);
+  });
+
+  test("accepts valid shell hooks and flags unknown events or bad matchers", () => {
+    expect(
+      validateConfig({
+        ...base,
+        hooks: { beforeTool: [{ matcher: "^bash$", command: "exit 0", timeoutMs: 5000 }], onFinish: [{ command: "echo done" }] },
+      }),
+    ).toEqual([]);
+    expect(
+      validateConfig({ ...base, hooks: { beforeTol: [{ command: "x" }] } }).some((e) => e.includes("not a known hook event")),
+    ).toBe(true);
+    expect(
+      validateConfig({ ...base, hooks: { beforeTool: [{ matcher: 5, command: "x" }] } }).some((e) => e.includes("matcher")),
+    ).toBe(true);
+    expect(
+      validateConfig({ ...base, hooks: { beforeTool: [{ command: "x", timeoutMs: 0 }] } }).some((e) => e.includes("timeoutMs")),
+    ).toBe(true);
+  });
+
+  test("accepts diagnostics config with a command and rejects empty or bad fields", () => {
+    expect(validateConfig({ ...base, diagnostics: { command: "bun run typecheck", timeoutMs: 30000 } })).toEqual([]);
+    expect(validateConfig({ ...base, diagnostics: {} }).some((e) => e.includes("diagnostics"))).toBe(true);
+    expect(validateConfig({ ...base, diagnostics: { command: "x", timeoutMs: -5 } }).some((e) => e.includes("timeoutMs"))).toBe(true);
   });
 });

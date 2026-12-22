@@ -18,3 +18,4 @@ import { spawnCollect as runProcess, type SpawnCollectOptions, type SpawnCollect
 export function spawnCollect(opts: SpawnCollectOptions): Promise<SpawnCollectResult> {
   return runProcess(opts);
 }
+

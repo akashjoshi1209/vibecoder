@@ -99,7 +99,7 @@ async function main() {
     config: cfg,
     router,
     onLog: onLogToConsole,
-    autoApproveExceptDestructive: (cfg as any).queue?.autoApproveExceptDestructive ?? true,
+    autoApproveExceptDestructive: (cfg as any).queue?.autoApproveExceptDestructive ?? false,
   };
 
   // Connectivity polling (using groq as the "online" indicator).

@@ -16,7 +16,7 @@ import type { RootConfig } from "./llm/client";
 import type { RoutingConfig } from "./llm/router";
 import { writeFileAtomic } from "./atomic-file";
 
-const LOCAL_MODEL = "qwen2.5:1.5b";
+const LOCAL_MODEL = "qwen3.5:9b";
 
 async function prompt(question: string, fallback: string, interactive: boolean): Promise<string> {
   if (!interactive) return fallback;

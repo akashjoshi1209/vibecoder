@@ -73,6 +73,7 @@ vibecoder --resume               # resume your most recent conversation
 vibecoder --resume mysession     # resume a named saved session
 vibecoder --max-steps 10         # cap the agent loop (default 40)
 vibecoder --cwd /some/path
+vibecoder auto --done-when "npm test" --max-iterations 8 "fix the failing tests"   # unattended loop (see below)
 ```
 
 ### Choose your free model
@@ -117,23 +118,106 @@ take full control (that file is used exactly as-is).
 A full-screen TUI with scrollback, streaming responses, and a status bar.
 
 - type a message and press Enter to run it — the prompt area auto-wraps
+- multi-line input: `Shift+Enter`, or end a line with `\` then Enter, or paste
+  text with newlines (bracketed paste keeps them as one message)
+- `!command` — run a shell command directly, without the model (permission
+  deny rules, network and destructive guards still apply)
+- `@path` — inline a file (or directory listing) into your message; `Tab`
+  completes file paths. Images: `/image <path>` stages them for the next message
 - `ctrl-c` — interrupt a running task · clear the input line · exit when idle
 - arrows / Home / End / `ctrl-left` / `ctrl-right` — move the cursor
 - `Up` / `Down` — history; `Tab` — command completion
 - `PageUp` / `PageDown` or the mouse wheel — scroll through the scrollback (`↑N/M` indicator in the status bar)
+- the status bar shows the context-window use (`ctx N%`), and a background
+  job's exit (`[bg-N] exited …`) is printed to the scrollback when it finishes
+- before every turn a restore point is taken automatically — `/rewind` puts
+  the workspace back to the latest one
 
 Commands:
 
 - `/provider <name>` and `/model <id>` — switch on the fly
 - `/route [auto|chat|heavy]` — model routing mode (see below)
 - `/approve [on|off]` — toggle per-tool approval prompts. Default **off** = no limits (agents act freely).
-- `/task <prompt> ;; <prompt>` — run prompts as **isolated child loops in parallel** (max 4), each with its own 12-step budget, 120s timeout, unattended workspace-scope permissions and — with `--trace` — a sibling trace file (`…task-N.jsonl`). Parallel is safe for disjoint files / read-only work; anything mutating shared state (same files, git, `.env`, the queue) must stay serial. The model-facing `task` tool fans out the same way from inside a turn.
+- `/task <prompt> ;; <prompt>` — run prompts as **isolated child loops in parallel** (max 4), each with its own 12-step budget, 120s timeout, unattended workspace-scope permissions and — with `--trace` — a sibling trace file (`…task-N.jsonl`). Flags: `--agent <name>` uses a preset from `.vibecoder/agents/<name>.md` (or `~/.vibecoder/agents/`, frontmatter `description`, `budget`, `worktree` + markdown body as system prompt); `--worktree` (or `worktree: true` in the preset) runs each child in a detached git worktree so edits never touch your tree (the path is printed on success, removed on failure). The model-facing `task` tool accepts the same `agent` / `worktree` fields per task. Parallel is safe for disjoint files / read-only work; anything mutating shared state (same files, git, `.env`, the queue) must stay serial.
+- `/rewind [n|#id|list]` — restore the workspace to an automatic per-turn restore point (`n=1` is the latest; `list` shows them); same confirmation rules as `/restore`
+- `/auto [options] <goal>` — run the **autonomous loop** in the TUI (same engine as `vibecoder auto`): the agent keeps working across turns until it declares the goal done, the `--done-when` check passes, or a budget runs out. `ctrl-c` interrupts; the conversation and cost ledger are updated when it finishes. Options: `--done-when <cmd>`, `--max-iterations <n>`, `--max-minutes <n>`, `--max-steps <n>`, `--approve-asks`, `--allow-destructive`, `--allow-network` (see `/auto --help`)
+- `/image <path…>` — attach image file(s) to your next message (vision models)
+- `/permissions` — show the active permission mode and `permissions.rules`. In the TUI, answering `all` at an approval prompt remembers an allow rule for that tool/command for the rest of the session; durable rules go in `permissions.rules` in `config.json`
 - `/save [name]`, `/resume [name]`, `/list`, `/delete <name>`, `/new`, `/clear`
 - `/about` — who vibecoder is: model card, provider, config, tools
 - `/reload-config` — apply staged `config.json` edits made by the agent
 - `/review-self-edits` — audit ledger + pending `config.json` diff
 - `/undo-self-edits` — reset `config.json` to the last approved state
+- `/cost` (`/usage`) — token + estimated cost report for the session
+- `/context` — token budget breakdown (system prompt, messages, digest, tool schemas)
+- `/compact` — summarize older history into a digest to free context
+- `/todos` — show the agent's current `todo_write` checklist
+- `/export [file]` — write the session transcript as markdown
+- `/init [--force]` — draft an `AGENTS.md` for the current project
+- `/brag`, `/graphify` — registered extension commands (also listed by `/help`)
+- Custom prompt templates: `.vibecoder/commands/<name>.md` in the project or
+  `~/.vibecoder/commands/<name>.md` (`$ARGUMENTS` is substituted)
 - `/help` — command help
+
+Project instructions are loaded automatically from `AGENTS.md`, `CLAUDE.md`,
+`.vibecoder/AGENTS.md` or `.claude/CLAUDE.md` in the workspace, plus a personal
+`~/.vibecoder/AGENTS.md`. A standalone `@path/to/file.md` line in an
+instruction file imports that file, and `AGENTS.md` / `CLAUDE.md` files in
+subdirectories are included too (bounded depth/count, cycles skipped).
+Long-running processes can be started in the
+background with the `bash_background` / `bash_output` / `bash_kill` tools, and
+multi-step work is tracked with `todo_write`.
+
+### Headless / scripting
+
+`vibecoder --output-format json --prompt "task"` prints exactly one JSON object
+to stdout (no banner, no streaming text): `text`, `provider`, `model`, `route`,
+`finishReason`, `steps`, `toolCalls`, `usage`, `estimatedCostUsd`, plus
+`blocked`/`reason` when a hook blocked the turn or `error` on failure. Exit code
+is 0 when the turn ran; non-zero for bad flags.
+
+### Autonomous mode (`vibecoder auto`)
+
+Give the agent a goal and walk away. `vibecoder auto` runs the normal agent loop
+as repeated turns, and between turns it decides whether to stop or nudge the
+model into another turn — no human observation or prompting needed:
+
+```bash
+vibecoder auto "add input validation to the signup form and make sure the tests pass"
+vibecoder auto --done-when "npm test" --max-iterations 8 "fix the failing tests"
+vibecoder auto --detach --log run.log --max-minutes 30 "refactor src/queue.ts and keep tests green"
+```
+
+How it decides when to stop:
+
+- **Control markers** — in autonomous mode the system prompt instructs the model
+  to end every reply with `AUTONOMOUS_DONE` (goal complete and verified) or
+  `AUTONOMOUS_CONTINUE: <next step>` (more to do). Markers are hidden from the
+  live stream and stripped from the saved transcript and final text.
+- **Completion check** — `--done-when "<cmd>"` runs a shell command after every
+  turn that declares done or ends naturally. Exit 0 = verified. On failure, its
+  output is fed back to the agent and the loop keeps going until it passes.
+- **Limits are nudges, not exits** — if a turn hits the per-turn step cap
+  (`--max-steps`, default from `config.maxSteps`) or the per-turn time limit, the
+  next iteration is told to continue where it stopped. A natural stop without a
+  marker gets one confirmation nudge, then is accepted as done.
+- **Budgets** — `--max-iterations` (default 10, cap 100), `--max-minutes`
+  (default 60, `0` = none), and `config.maxCostUsd` (checked cumulatively across
+  iterations; if pricing/usage is unknown the run stops rather than guessing).
+
+Safety, unchanged from interactive runs: file tools stay inside the workspace,
+the destructive/network guards from `config.json` apply, and permission-model
+`ask` requests are **refused** (nobody is there to answer) unless you pass
+`--approve-asks`. `--allow-destructive` / `--allow-network` opt out of those two
+guards for the run; the CLI's `--sandbox`, `--no-network`, `--deny-destructive`
+flags still apply. A restore point is taken before the run; the transcript is
+saved as a session (`auto-<timestamp>`), and `--output-format json` prints one
+summary object (`status`, `iterations`, `verifications`, `finalText`, `usage`,
+`estimatedCostUsd`, `sessionId`, …). Exit codes: `0` done/verified, `2` bad
+arguments, `1` budget exhausted or error, `130` interrupted. `--detach` starts
+the run in the background (log at `--log <file>` or
+`<session-dir>/auto/auto-<ts>.log`) and prints the pid, log path and how to
+stop it.
 
 ## Self-knowledge & self-editing
 
@@ -156,6 +240,9 @@ Key fields:
 
 - `provider` / `model` — defaults
 - `permissions` — `allow`/`ask`/`deny` for destructive commands, network, and workspace-scoped filesystem access (see [THREAT_MODEL.md](THREAT_MODEL.md) for exactly what that does and does not protect)
+- `permissions.rules` — remembered rules: `[{ "tool": "bash", "match": "npm test*", "action": "allow" }]` (`match` is a glob over the shell command or file path; omit `tool` for any tool; `deny` always outranks `allow`; `allow` only downgrades an `ask`)
+- `hooks` — shell hooks run with `bash -lc`: `beforePrompt`, `beforeTool`, `afterTool`, `afterStep`, `onFinish`; each entry is `{ "command": "...", "matcher": "^bash$", "timeoutMs": 5000 }` (`matcher` is a tool-name regex, optional). The event is passed as `VIBECODER_HOOK_*` env vars. For `beforePrompt` / `beforeTool`, **exit code 2 blocks** the prompt/tool and the hook output is shown as the reason; other non-zero exits are advisory (logged, not blocking).
+- `diagnostics` — `{ "command": "bun run typecheck", "timeoutMs": 60000 }`: after every successful `write_file` / `edit_file` the command runs and its output is appended to the tool result (pass/fail + exit code)
 - `maxCostUsd` — an estimated spend guard. It needs known pricing and provider token usage; it limits output where possible, but one response can exceed the estimate.
 - `temperature`, `maxInputTokens`, `maxInputTokensPerMinute` — sampling + budget controls
 - `providers` — any OpenAI-compatible endpoint or Anthropic, one entry per provider

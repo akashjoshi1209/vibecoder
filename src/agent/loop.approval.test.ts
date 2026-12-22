@@ -253,18 +253,41 @@ describe("cost accounting in the loop", () => {
     expect(res.finalText).toBe("answer");
   });
 
-  test("no cap and no rates means no limit, not a crash", async () => {
+  test("a cap without known rates fails closed instead of running unenforced", async () => {
+    let calls = 0;
+    const provider = async (_o: ChatOptions, onChunk: (c: ChatChunk) => void): Promise<StreamResult> => {
+      calls++;
+      const usage: TokenUsage = { promptTokens: 1_000_000, completionTokens: 1_000_000 };
+      onChunk({ content: "answer", usage });
+      return { text: "answer", toolCalls: [], finishReason: "stop", usage };
+    };
+    const res = await runAgent(
+      {
+        ...base,
+        provider,
+        toolCtx: { cwd: tmp },
+        maxCostUsd: 0.0001,
+      },
+    );
+    // Without rates the cap cannot be evaluated, so the turn refuses to spend
+    // rather than running with an unenforceable cap.
+    expect(calls).toBe(0);
+    expect(res.costCapHit).toBeUndefined();
+    expect(res.costCapUnavailable).toBe(true);
+    expect(res.finishReason).toBe("cost_cap_unavailable");
+    expect(res.finalText).toContain("cannot be enforced");
+  });
+
+  test("no cap and no rates is an ordinary unlimited turn", async () => {
     const res = await runAgent(
       {
         ...base,
         provider: usageProvider({ promptTokens: 1_000_000, completionTokens: 1_000_000 }),
         toolCtx: { cwd: tmp },
-        maxCostUsd: 0.0001,
       },
     );
-    // Without rates the cap cannot be evaluated. Claiming enforcement here would
-    // be worse than not offering one.
     expect(res.costCapHit).toBeUndefined();
+    expect(res.costCapUnavailable).toBeUndefined();
     expect(res.finalText).toBe("answer");
   });
 });

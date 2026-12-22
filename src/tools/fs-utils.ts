@@ -21,12 +21,15 @@ export function resolve(p: string, ctx: ToolContext): string {
  * stopped the call; `domain` defaults to fs.read because that is what
  * search/glob-style callers do — write tools pass fs.write.
  */
-export function pathDenied(p: string, ctx: ToolContext, domain: PermissionDomain = "fs.read"): string | null {
+export function pathDenied(p: string, ctx: ToolContext, domain: PermissionDomain = "fs.read", tool?: string): string | null {
   const perms = ctx.permissions;
   // No permissions on the context means no sandbox was requested.
   if (!perms) return null;
   const abs = resolve(p, ctx);
-  const d = auditDecision({ ...decide({ domain, perms, path: abs }), tool: domain });
+  const d = auditDecision({ ...decide({ domain, perms, path: abs, tool, subject: abs }), tool: tool ?? domain });
   if (d.action === "allow") return null;
+  if (d.rule.startsWith("rule:deny")) {
+    return `BLOCKED: ${abs} is denied by permission rule ${d.rule} (config permissions.rules).`;
+  }
   return `BLOCKED: ${abs} is outside the allowed workspace (${perms.workspaceRoot}). Set permissions.filesystem to "full" to allow it.`;
 }

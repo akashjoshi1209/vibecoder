@@ -1,6 +1,8 @@
 import type { ToolDefinition } from "../llm/types";
 import { isApprovalRequired } from "./approval";
 import { validateTool, TOOL_SCHEMA_VERSION, type ToolCostMeta, type ToolTraceEvent } from "./schema";
+import { spawnCollect } from "./proc";
+import { filterEnv } from "../permissions";
 
 export interface ToolContext {
   cwd: string;
@@ -23,6 +25,9 @@ export interface ToolContext {
   runChild?: (spec: import("../queue-runner").ChildLoopSpec) => Promise<
     import("../queue-runner").ChildLoopResult
   >;
+  /** Post-edit diagnostics (config.diagnostics): run after a successful
+   *  write_file/edit_file and append the output to the tool result. */
+  diagnostics?: import("../llm/client").DiagnosticsConfig;
 }
 
 export interface Tool {
@@ -84,7 +89,7 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
   try {
     const out = await tool.run(args, ctx);
     emitTrace(!/^(ERROR|BLOCKED)/.test(out));
-    return out;
+    return await appendDiagnostics(name, out, ctx);
   } catch (err: any) {
     emitTrace(false);
     // An approval request is control flow, not an error to flatten into a
@@ -93,6 +98,28 @@ export async function executeTool(name: string, args: Record<string, unknown>, c
     if (isApprovalRequired(err)) throw err;
     return `ERROR: ${err?.message ?? String(err)}`;
   }
+}
+
+const DIAGNOSED_TOOLS = new Set(["write_file", "edit_file"]);
+
+/** Run the configured diagnostics command after a successful edit and append
+ *  its output to the tool result, so the agent sees typecheck/lint errors in
+ *  the same turn instead of finding out later. */
+async function appendDiagnostics(name: string, out: string, ctx: ToolContext): Promise<string> {
+  const dg = ctx.diagnostics;
+  if (!dg?.command || !DIAGNOSED_TOOLS.has(name) || /^(ERROR|BLOCKED)/.test(out)) return out;
+  const timeoutMs = Math.min(300_000, Math.max(1_000, dg.timeoutMs ?? 60_000));
+  const res = await spawnCollect({
+    cmd: ["bash", "-lc", dg.command],
+    cwd: ctx.cwd,
+    env: { ...filterEnv(process.env, ctx.permissions), NO_COLOR: "1" },
+    timeoutMs,
+    signal: ctx.signal,
+  });
+  const body = [res.stdout.trim(), res.stderr.trim()].filter(Boolean).join("\n");
+  const clipped = body.length > 4000 ? body.slice(0, 4000) + "\n…(truncated)" : body;
+  const status = res.timedOut ? `timed out after ${timeoutMs}ms` : res.exitCode === 0 ? "passed" : `exit ${res.exitCode}`;
+  return `${out}\n\n[diagnostics: ${dg.command} — ${status}${clipped ? `]\n${clipped}` : "]"}`;
 }
 
 /** True when the active permission model may require a human decision mid-run.

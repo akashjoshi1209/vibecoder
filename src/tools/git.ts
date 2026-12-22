@@ -3,6 +3,8 @@ import { networkDenied } from "./network-policy";
 import { childEnv } from "./child-env";
 import { spawnCollect } from "./proc";
 import { pathDenied } from "./fs-utils";
+import { ApprovalRequiredError, approvalSig } from "./approval";
+import { auditDecision, decide } from "../permissions";
 import { recordNote } from "../changelog";
 
 // ── read-only git operations ────────────────────────────────────────────────────
@@ -97,8 +99,14 @@ registerTool({
       runGit(["branch", "-r"], "git branch -r", ctx),
     ]);
     const lines: string[] = [];
-    if (local) lines.push("--- local branches ---"); lines.push(local);
-    if (remote) lines.push("--- remote branches ---"); lines.push(remote);
+    if (local) {
+      lines.push("--- local branches ---");
+      lines.push(local);
+    }
+    if (remote) {
+      lines.push("--- remote branches ---");
+      lines.push(remote);
+    }
     return lines.join("\n") || "(no branches found)";
   },
 });
@@ -169,7 +177,7 @@ registerTool({
     function: {
       name: "git_push_ff",
       description:
-        "Push the current branch to its upstream, fast-forward only (git push --ff-only). Safe non-destructive push. Returns the push output or a note if there is no upstream. Read-only in effect (no force, no rebase).",
+        "Push the current branch to its upstream, fast-forward only (plain git push: git rejects non-fast-forward updates unless forced). Safe non-destructive push. Returns the push output or a note if there is no upstream. Read-only in effect (no force, no rebase).",
       parameters: {
         type: "object",
         properties: {
@@ -183,21 +191,37 @@ registerTool({
     if (ctx.planPhase) return gitPlanBlocked("push")!;
     const denied = networkDenied(ctx, "git_push_ff", remote);
     if (denied) return denied;
-    // A push reaches a remote and can publish or overwrite someone else's work.
-    // With destructive=deny the policy layer is only consulted for shell
-    // commands, so a mutating git tool has to ask the gate itself.
-    if (ctx.permissions?.destructive === "deny") {
+    // A push reaches a remote and publishes commits. With destructive=deny the
+    // policy layer is only consulted for shell commands, so a mutating git tool
+    // has to ask the gate itself; "ask" throws ApprovalRequiredError like bash.
+    const d = auditDecision({
+      ...decide({
+        domain: "shell.destructive",
+        perms: ctx.permissions,
+        reason: ctx.permissions && ctx.permissions.destructive !== "allow" ? `git push to ${remote}` : null,
+      }),
+      tool: "git_push_ff",
+    });
+    if (d.action === "deny") {
       return "BLOCKED (deny): git push publishes to a remote. Set permissions.destructive to \"ask\" or \"allow\" to permit it.";
+    }
+    const consented =
+      ctx.approval?.tool === "git_push_ff" && ctx.approval.sig === approvalSig("git_push_ff", args);
+    if (d.action === "ask" && !consented) {
+      throw new ApprovalRequiredError("git_push_ff", `git push to ${remote} publishes commits`, args);
     }
     // Determine current branch.
     const branchOut = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], "git rev-parse --abbrev-ref HEAD", ctx);
     const branch = branchOut.trim();
     if (!branch || branch === "HEAD") return "NOTE: not on a named branch (detached HEAD) — nothing to push";
-    const push = await runGit(["push", "--force-with-lease", remote, branch], `git push --force-with-lease ${remote} ${branch}`, ctx);
+    // Genuinely fast-forward only: plain `git push` (no --force) rejects a
+    // non-fast-forward update, and git push has no --ff-only option at all.
+    const push = await runGit(["push", remote, branch], `git push ${remote} ${branch}`, ctx);
     if (push.includes("Everything up-to-date")) return `up to date on ${remote}/${branch}`;
-    // A force-push rewrites published history, which is far less recoverable
-    // than a local edit. Put it in the session timeline next to the changes.
-    recordNote("git_push_ff", `force-pushed ${branch} to ${remote} (history rewritten — local reflog is the only undo)`);
+    if (failedExit(push)) {
+      return `ERROR: git push failed — the remote may have diverged; merge or rebase locally first:\n${push}`;
+    }
+    recordNote("git_push_ff", `pushed ${branch} to ${remote} (fast-forward)`);
     return push;
   },
 });
@@ -240,6 +264,10 @@ async function runGit(args: string[], label: string, ctx: ToolContext): Promise<
   if (res.exitCode !== 0) out += (out ? "\n" : "") + `[exit code: ${res.exitCode}]`;
   if (!out) out = "(no output)";
   return out;
+}
+
+function failedExit(out: string): boolean {
+  return /\[exit code: [1-9]/.test(out);
 }
 
 function truncate(s: string, maxLines: number): string {
@@ -290,8 +318,11 @@ registerTool({
 
     // Commit
     const commit = await runGit(["commit", "-m", message], `git commit -m "${message}"`, ctx);
-    const hashMatch = commit.match(/\[(\w+\s+\d+\s+[a-f0-9]+)\]/);
-    const summary = hashMatch ? hashMatch[1] : commit;
+    // A failed commit (nothing staged, hook rejection) must not be reported as
+    // a commit or written into the session timeline as one.
+    if (failedExit(commit)) return `ERROR: git commit failed:\n${commit}`;
+    const hashMatch = commit.match(/\[([^\]]+)\]/);
+    const summary = hashMatch ? hashMatch[1] : commit.split("\n")[0];
 
     // Note it in the session timeline. A commit is the point where the working
     // tree stops being recoverable from the pre-images alone — /revert can undo
@@ -334,13 +365,20 @@ registerTool({
     }
 
     let branch: string;
-    if (base) {
+    // `git checkout -b` fails if the branch already exists, so an existing
+    // branch is switched to instead (the tool's documented behaviour).
+    const probe = await runGit(["rev-parse", "--verify", `refs/heads/${name}`], "git rev-parse", ctx);
+    const exists = !failedExit(probe);
+    if (exists) {
+      branch = await runGit(["checkout", name], `git checkout ${name}`, ctx);
+    } else if (base) {
       branch = await runGit(["checkout", "-b", name, base], `git checkout -b ${name} ${base}`, ctx);
     } else {
       branch = await runGit(["checkout", "-b", name], `git checkout -b ${name}`, ctx);
     }
+    if (failedExit(branch)) return `ERROR: git checkout failed:\n${branch}`;
     const hashMatch = branch.match(/Switched to a new branch '([^']+)'/);
-    const result = hashMatch ? hashMatch[1] : branch;
+    const result = exists ? name : hashMatch ? hashMatch[1] : branch.trim();
     return `On branch: ${result}`;
   },
 });

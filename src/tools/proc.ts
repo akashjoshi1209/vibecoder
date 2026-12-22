@@ -327,6 +327,93 @@ export function spawnSession(opts: SpawnSessionOptions): SpawnSession {
   };
 }
 
+/** A long-lived child started for the background-job tools: combined stdout and
+ *  stderr stream to data listeners, exit is replayed to late listeners, and the
+ *  whole process tree can be killed on demand. */
+export interface SpawnBackgroundOptions {
+  cmd: string[];
+  cwd?: string;
+  env?: Record<string, string>;
+}
+
+export interface BackgroundProcess {
+  readonly pid: number | undefined;
+  readonly alive: boolean;
+  onData(cb: (chunk: string) => void): void;
+  onExit(cb: (code: number | null) => void): void;
+  kill(): void;
+}
+
+export function spawnBackground(opts: SpawnBackgroundOptions): BackgroundProcess {
+  let child: ChildProcess | null = null;
+  let dataCb: ((chunk: string) => void) | null = null;
+  const exitCbs: Array<(code: number | null) => void> = [];
+  let exited = false;
+  let exitCode: number | null = null;
+  let alive = true;
+  const emit = (chunk: string) => {
+    try {
+      dataCb?.(chunk);
+    } catch {
+      /* listener errors must not break the pipe */
+    }
+  };
+  const emitExit = (code: number | null) => {
+    if (exited) return;
+    exited = true;
+    alive = false;
+    exitCode = code;
+    for (const cb of exitCbs) {
+      try {
+        cb(code);
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  try {
+    child = spawn(resolveCommand(opts.cmd[0]), opts.cmd.slice(1), {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", "pipe", "pipe"],
+      detached: platform() !== "win32",
+    });
+  } catch (err: unknown) {
+    const msg = err && typeof err === "object" && "message" in err ? String((err as Record<string, unknown>).message) : String(err);
+    queueMicrotask(() => {
+      emit(`spawn error: ${msg}\n`);
+      emitExit(-1);
+    });
+  }
+  if (child) {
+    child.stdout?.on("data", (d: Buffer) => emit(d.toString()));
+    child.stderr?.on("data", (d: Buffer) => emit(d.toString()));
+    child.on("close", (code) => emitExit(code ?? -1));
+    child.on("error", (err: Error) => {
+      emit(`spawn error: ${err.message}\n`);
+      emitExit(-1);
+    });
+  }
+  return {
+    get pid() {
+      return child?.pid;
+    },
+    get alive() {
+      return alive;
+    },
+    onData(cb) {
+      dataCb = cb;
+    },
+    onExit(cb) {
+      if (exited) cb(exitCode);
+      else exitCbs.push(cb);
+    },
+    kill() {
+      if (child) killProcessTree(child);
+    },
+  };
+}
+
 export function spawnCollect(opts: SpawnCollectOptions): Promise<SpawnCollectResult> {
   return new Promise<SpawnCollectResult>((resolvePromise) => {
     let child: ChildProcess | null = null;

@@ -1,5 +1,6 @@
 import { KeyReader, type KeyEvent, ansi, disableMouse, displayWidth, enableMouse, enableRawMode, getSize, out, paint, restoreTerminal, wrapAnsi, wrapText } from "./terminal";
-import { normalizeForPrompt, readClipboard } from "./clipboard";
+import { readClipboard } from "./clipboard";
+import { completeMention } from "../mentions";
 import { theme } from "./present/theme";
 
 export type ConfirmAnswer = "yes" | "no" | "all";
@@ -8,6 +9,14 @@ export interface TUICallbacks {
   onSubmit(line: string): void;
   onAbort(): void;
   onResize?(rows: number, cols: number): void;
+  /** Workspace cwd for `@path` tab-completion. */
+  getCwd?(): string;
+  /** Pre-colored lines for the idle welcome composition (shown while the
+   *  scrollback is empty). Re-read on every idle render. */
+  getWelcome?(): string[];
+  /** Chat-screen header (shown once scrollback has content): pre-colored brand
+   *  text on the left and widgets (clock, weather) flush right. */
+  getHeader?(): { left: string; right: string } | null;
 }
 
 interface StreamLine {
@@ -24,6 +33,7 @@ interface StatusLine {
 const MAX_SCROLLBACK = 2000;
 const WHEEL_STEP = 4;
 const INPUT_PREFIX_COLS = 3; // "❯ " => wide glyph (2) + space
+const HEADER_ROWS = 2; // header line + rule
 
 export class TUI {
   private rows: number;
@@ -42,7 +52,13 @@ export class TUI {
   approveMode: "off" | "on" = "off";
   private running = true;
   private keyHandler: ((ev: KeyEvent) => void) | null = null;
-  private commands = ["help", "copy", "clear", "provider", "model", "approve", "exit"];
+  private clockTimer: ReturnType<typeof setTimeout> | null = null;
+  private commands = [
+    "help", "copy", "clear", "provider", "model", "route", "approve", "plan", "permissions",
+    "diff", "revert", "checkpoint", "restore", "rewind", "save", "resume", "list", "delete",
+    "about", "reload-config", "review-self-edits", "undo-self-edits", "new", "queue", "run-now",
+    "task", "auto", "context", "compact", "cost", "todos", "export", "init", "image", "brag", "graphify", "exit",
+  ];
   private promptOverride: string | null = null;
 
   constructor(rows: number, cols: number, private callbacks: TUICallbacks) {
@@ -57,12 +73,31 @@ export class TUI {
     this.cols = s.cols;
     out("\x1b[?1049h"); // alternate screen
     out("\x1b[?25l"); // hide cursor
+    out("\x1b[?2004h"); // bracketed paste: multi-line pastes arrive as one "paste" event
     enableRawMode();
     enableMouse();
     out("\x1b[H\x1b[2J");
     this.render();
     process.stdout.on("resize", this.onWinch);
+    this.armClock();
     this.loop();
+  }
+
+  /** Repaint on demand, e.g. when the async weather widget resolves. */
+  refresh(): void {
+    if (this.running) this.render();
+  }
+
+  /** Re-render at each minute boundary so the header clock stays current. */
+  private armClock(): void {
+    const tick = () => {
+      if (!this.running) return;
+      this.render();
+      this.clockTimer = setTimeout(tick, 60_000);
+      this.clockTimer.unref();
+    };
+    this.clockTimer = setTimeout(tick, 60_000 - (Date.now() % 60_000) + 50);
+    this.clockTimer.unref();
   }
 
   private onWinch = () => {
@@ -109,10 +144,23 @@ export class TUI {
   private handleIdle(ev: KeyEvent): void {
     switch (ev.kind) {
       case "char":
-        this.input = this.input.slice(0, this.cursor) + ev.char + this.input.slice(this.cursor);
-        this.cursor++;
+        this.insertText(ev.char);
+        break;
+      case "paste":
+        // Bracketed paste: keep newlines as newlines (multi-line input).
+        this.insertText(ev.text.replace(/\r\n?/g, "\n"));
+        break;
+      case "newline":
+        this.insertText("\n");
         break;
       case "enter":
+        // Trailing backslash at the end of the line continues on a new line
+        // (Shift+Enter does the same where the terminal reports it).
+        if (this.cursor === this.input.length && this.input.endsWith("\\")) {
+          this.input = this.input.slice(0, -1) + "\n";
+          this.cursor = this.input.length;
+          break;
+        }
         if (!this.input.trim()) return;
         this.submit();
         break;
@@ -197,10 +245,9 @@ export class TUI {
         // Paste: terminals with a native paste binding send the text directly
         // (and it lands char-by-char through "char"); ^V arrives here instead.
         void readClipboard().then((raw) => {
-          const text = raw === null ? null : normalizeForPrompt(raw);
+          const text = raw === null ? null : raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g, "");
           if (text) {
-            this.input = this.input.slice(0, this.cursor) + text + this.input.slice(this.cursor);
-            this.cursor += text.length;
+            this.insertText(text);
           } else {
             this.setStatus(raw === null ? "clipboard unavailable" : "clipboard is empty", 8);
           }
@@ -228,18 +275,41 @@ export class TUI {
     }
   }
 
+  private insertText(text: string): void {
+    this.input = this.input.slice(0, this.cursor) + text + this.input.slice(this.cursor);
+    this.cursor += text.length;
+  }
+
   private complete(): void {
-    if (!this.input.startsWith("/")) return;
-    const parts = this.input.split(" ");
-    if (parts.length === 1) {
-      const partial = this.input.slice(1);
-      const matches = this.commands.filter((c) => c.startsWith(partial));
-      if (matches.length === 1) {
-        this.input = "/" + matches[0];
-        this.cursor = this.input.length;
-      } else if (matches.length > 1) {
-        this.printToScrollback(paint(`  ${matches.join("  ")}`, 7), true);
+    if (this.input.startsWith("/")) {
+      const parts = this.input.split(" ");
+      if (parts.length === 1) {
+        const partial = this.input.slice(1);
+        const matches = this.commands.filter((c) => c.startsWith(partial));
+        if (matches.length === 1) {
+          this.input = "/" + matches[0];
+          this.cursor = this.input.length;
+        } else if (matches.length > 1) {
+          this.printToScrollback(paint(`  ${matches.join("  ")}`, 7), true);
+        }
       }
+      return;
+    }
+    // `@path` file mentions: complete the token immediately before the cursor.
+    const before = this.input.slice(0, this.cursor);
+    const m = /(^|\s)(@[^\s]*)$/.exec(before);
+    if (!m) return;
+    const token = m[2];
+    const tokenStart = this.cursor - token.length;
+    const matches = completeMention(this.callbacks.getCwd?.() ?? process.cwd(), token);
+    if (!matches.length) return;
+    if (matches.length === 1) {
+      const only = matches[0];
+      const suffix = only.dir ? "" : " ";
+      this.input = this.input.slice(0, tokenStart) + only.value + suffix + this.input.slice(this.cursor);
+      this.cursor = tokenStart + only.value.length + suffix.length;
+    } else {
+      this.printToScrollback(paint(`  ${matches.map((x) => x.value).join("  ")}`, 7), true);
     }
   }
 
@@ -363,6 +433,10 @@ export class TUI {
 
   private render(): void {
     const colW = Math.max(10, this.cols - 1);
+    // The header (brand + clock/weather widgets) belongs to the chat screen;
+    // the idle welcome composition keeps the full area.
+    const idle = this.scrollback.length === 0 && !this.stream.text;
+    const header = idle ? null : this.callbacks.getHeader?.() ?? null;
 
     // Input block: the prompt auto-wraps across as many bottom rows as fit, so
     // the whole message stays visible while typing.
@@ -380,7 +454,7 @@ export class TUI {
     }
     const inputTop = this.rows - shownInputRows + 1;
     const statusRow = inputTop - 1;
-    const contentRows = Math.max(1, statusRow - 1);
+    const contentRows = Math.max(1, statusRow - 1 - (header ? HEADER_ROWS : 0));
 
     const rendered: string[] = [];
     for (const l of this.scrollback) {
@@ -405,13 +479,37 @@ export class TUI {
 
     // Move to origin (top of alt screen) and repaint
     let output = "\x1b[H";
-    // idle composition: blank content area (no wordmark). Input choke paints "+  Ask anything...", status row paints "● Ready".
-    if (vis.length === 0 && !this.stream.text) {
-      for (let r = 0; r < contentRows; r++) output += `\x1b[${r + 1};1H\x1b[K`;
+    // Idle composition: the welcome block while nothing has been printed yet.
+    // The input row paints "+  Ask anything..."; the status row shows the route.
+    if (idle) {
+      const blockW = Math.max(24, Math.min(96, colW - 4));
+      const indent = " ".repeat(Math.max(0, Math.floor((colW - blockW) / 2)));
+      const welcome: string[] = [];
+      for (const l of this.callbacks.getWelcome?.() ?? []) {
+        const segments = l.includes("\x1b") ? wrapAnsi(l, blockW) : wrapText(l, blockW);
+        for (const s of segments) welcome.push(s);
+      }
+      const top = Math.max(0, Math.floor((contentRows - welcome.length) / 2) - 1);
+      for (let r = 0; r < contentRows; r++) {
+        const line = welcome[r - top];
+        output += `\x1b[${r + 1};1H${line !== undefined ? indent + line + "\x1b[K" : "\x1b[K"}`;
+      }
     } else {
+      let contentTop = 1;
+      if (header) {
+        const leftW = displayWidth(header.left);
+        const rightW = displayWidth(header.right);
+        const headerLine =
+          leftW + rightW < colW
+            ? header.left + " ".repeat(colW - leftW - rightW) + header.right
+            : (wrapAnsi(header.right, colW)[0] ?? "");
+        output += `\x1b[1;1H${headerLine}\x1b[K`;
+        output += `\x1b[2;1H${ansi.dim}${"─".repeat(colW)}${ansi.reset}\x1b[K`;
+        contentTop = HEADER_ROWS + 1;
+      }
       for (let r = 0; r < contentRows; r++) {
         const line = vis[r];
-        output += `\x1b[${r + 1};1H`;
+        output += `\x1b[${contentTop + r};1H`;
         output += line ? line + "\x1b[K" : "\x1b[K";
       }
     }
@@ -438,7 +536,7 @@ export class TUI {
     for (let r = 0; r < shownInputRows; r++) {
       const line = inputLines[this.inputOffset + r] ?? "";
       if (r === 0 && !this.input.trim()) {
-        const placeholder = theme.muted + "+  Ask anything..." + theme.reset;
+        const placeholder = theme.muted + "Ask anything..." + theme.reset;
         output += `\x1b[${inputTop + r};1H`;
         output += theme.violet + "+" + theme.reset + "  " + placeholder + "\x1b[K" + ansi.reset;
         continue;
@@ -457,7 +555,9 @@ export class TUI {
   close(): void {
     if (!this.running) return;
     this.running = false;
+    if (this.clockTimer) clearTimeout(this.clockTimer);
     process.stdout.removeListener("resize", this.onWinch);
+    out("\x1b[?2004l");
     out("\x1b[?25h");
     out("\x1b[?1049l");
     disableMouse();
